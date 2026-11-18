@@ -3,10 +3,12 @@ once where the QDQ graph rounds every probability, so against the graph it stays
 
 from __future__ import annotations
 
+import json
+
 import numpy as np
 import onnx
 import pytest
-from aie4ml import from_onnx
+from aie4ml import design_directives, from_onnx
 from aie4ml.errors import ConfigRefused
 from aie4ml.ir.graph import input_tensor_for_role
 from aie4ml.op_impls.families.attention.common import RECIP_TABLE, THETA_SHIFT
@@ -270,3 +272,19 @@ def test_x86_matches_the_kernels_arithmetic(case, tmp_path):
     np.testing.assert_array_equal(got.reshape(want.shape), want)
     graph = np.clip(np.rint(ref['c'] * 2**OUT_FRAC), -128, 127).reshape(want.shape)
     assert np.abs(want - graph).max() <= 2
+
+
+def test_a_recorded_head_is_built_again_place_for_place(tmp_path):
+    """design_directives pins the fused head's place too, which leaves it fused: a Softmax's placement is the op's."""
+    config = {'Part': AIE_MLV2, 'AIEConfig': {'Iterations': 1}}
+    first = from_onnx(_head(32, 16, bias=8), config, output_dir=tmp_path / 'first', project_name='proj')
+    first.write()
+    recorded = tmp_path / 'first' / 'aie_pipeline.json'
+    pinned = {**config, 'LayerDirectives': design_directives(recorded)}
+    assert 'placement' in pinned['LayerDirectives']['attn']
+    again = from_onnx(_head(32, 16, bias=8), pinned, output_dir=tmp_path / 'again', project_name='proj')
+    again.write()
+    assert [n.op_type for n in again.context.ir.logical.nodes] == [n.op_type for n in first.context.ir.logical.nodes]
+    replayed = tmp_path / 'again' / 'aie_pipeline.json'
+    first_places, places = (json.loads(path.read_text())['physical']['placements'] for path in (recorded, replayed))
+    assert first_places == places

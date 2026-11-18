@@ -19,7 +19,7 @@ class FuseAttention(AIEPass):
     """Fuse a matmul reading K transposed, the Softmax over its rows and the matmul with V, and an Add of a logits bias
     U before the Softmax, into one 'attention' op where a variant implements it. Runs after FoldScale and FoldViewOps,
     which leave the scales and K's transpose as attributes. The op takes the Softmax's name and directives; a Softmax
-    directed beyond 'parallelism', or a directed matmul or Add, stays as it is."""
+    directed beyond its 'parallelism' and 'placement', or a directed matmul or Add, stays as it is."""
 
     def __init__(self):
         self.name = 'fuse_attention'
@@ -97,7 +97,9 @@ def _head(graph, softmax: OpNode) -> Optional[_Head]:
     if scores is None or scores.op_type != 'matmul' or _sole_consumer(graph, logits, reader.op_type) is not reader:
         return None
     context = _sole_consumer(graph, softmax.outputs[0], 'matmul')
-    if context is None or scores.directives or context.directives or set(softmax.directives) - {'parallelism'}:
+    if context is None or scores.directives or context.directives:
+        return None
+    if set(softmax.directives) - {'parallelism', 'placement'}:
         return None
     q, k = input_tensor_for_role(scores, 'lhs'), input_tensor_for_role(scores, 'rhs')
     p, v = input_tensor_for_role(context, 'lhs'), input_tensor_for_role(context, 'rhs')

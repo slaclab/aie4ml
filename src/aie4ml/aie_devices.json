@@ -53,7 +53,8 @@
       "Dma": {
         "Tile": {"Bds": 16, "BdPools": 1, "Channels": 2, "Dimensions": 3, "ZeroPadding": false},
         "MemTile": {"Bds": 48, "BdPools": 2, "Channels": 6, "Dimensions": 4, "ZeroPadding": true}
-      }
+      },
+      "MemTile": {"Bytes": 524288}
     },
     "AIE-MLV2": {
       "VectorBytes": 64,
@@ -81,7 +82,8 @@
       "Dma": {
         "Tile": {"Bds": 16, "BdPools": 1, "Channels": 2, "Dimensions": 3, "ZeroPadding": false},
         "MemTile": {"Bds": 48, "BdPools": 2, "Channels": 6, "Dimensions": 4, "ZeroPadding": true}
-      }
+      },
+      "MemTile": {"Bytes": 524288}
     }
   },
   "parts": {
@@ -110,6 +112,7 @@
       "Rows": 8,
       "PLColumnStart": 5,
       "RowStart": 0,
+      "MemTileRows": 2,
       "PLClockFreqMHz": 312.5,
       "BlockRAM": {
         "Blocks": 600,
@@ -129,6 +132,7 @@
       "Rows": 4,
       "PLColumnStart": 4,
       "RowStart": 0,
+      "MemTileRows": 2,
       "PLClockFreqMHz": 312.5
     }
   },

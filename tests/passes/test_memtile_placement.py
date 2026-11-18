@@ -1,0 +1,87 @@
+"""Memory-tile buffers placed by aie4ml (`PlaceMemtileBuffers`) and their streams routed from there."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+from aie4ml.errors import ConfigRefused
+from aie4ml.passes.transport import PlaceMemtileBuffers
+from aie4ml.passes.transport.routing import _candidates
+from aie4ml.passes.verify_physical import verify_stream_routes
+from aie4ml.writer import AIEProjectEmitter
+from helpers import TensorProto, dq, helper, lower, make_model, numpy_helper, parallelism, qdq, qparams
+
+AIE_MLV2_PART = 'xc2ve3858-ssva2112-2MP-e-S'
+
+
+def _fanned_out(rows=64, features=48, out=64):
+    """x -> d1 -> d2: d1 in two row bands, d2 in four row bands of three K slices; each band of d1 goes to 6 tiles."""
+    rng = np.random.default_rng(3)
+    nodes: list = []
+    for name in ('x', 'w1', 'w2'):
+        dq(nodes, f'{name}_i8', name, name)
+    nodes.append(helper.make_node('MatMul', ['x', 'w1'], ['h_raw'], name='d1'))
+    qdq(nodes, 'h_raw', 'h', 'h')
+    nodes.append(helper.make_node('MatMul', ['h', 'w2'], ['y_raw'], name='d2'))
+    qdq(nodes, 'y_raw', 'y', 'y')
+    return make_model(
+        'fanned_out',
+        nodes=nodes,
+        inputs=[('x_i8', TensorProto.INT8, [rows, features])],
+        outputs=[('y', TensorProto.FLOAT, [rows, out])],
+        initializers=[
+            *(p for name in ('x', 'w1', 'w2', 'h', 'y') for p in qparams(name)),
+            numpy_helper.from_array(rng.integers(-4, 4, size=(features, features), dtype=np.int8), 'w1_i8'),
+            numpy_helper.from_array(rng.integers(-4, 4, size=(features, out), dtype=np.int8), 'w2_i8'),
+        ],
+    )
+
+
+DIRECTIVES = {'d1': parallelism(2, contract='outer'), 'd2': parallelism(4, cas_length=3, contract='outer')}
+
+
+def _units(ctx):
+    return [b for b in ctx.ir.physical.plan['buffers'] if b['tensor'] == 'h_raw']
+
+
+def test_a_legs_units_take_memory_tiles_of_their_own_in_columns_their_streams_fit(tmp_path):
+    """d2's 12 slices of h leave through two units of 6 readers: each on a memory tile of its own, in columns apart,
+    as one column's north ports carry 6 streams; their copies back to back, and the graph pins them there."""
+    ctx = lower(_fanned_out(), tmp_path, DIRECTIVES, part=AIE_MLV2_PART)
+    units = _units(ctx)
+    assert sorted(len(u['readers']) for u in units) == [6, 6]
+    places = [u['place'] for u in units]
+    assert len({p['col'] for p in places}) == 2
+    tiles = [(b['place']['col'], b['place']['row']) for b in ctx.ir.physical.plan['buffers']]
+    assert len(tiles) == len(set(tiles))
+    assert all(u['place']['offsets'] == [0, u['bytes']] for u in units)
+    AIEProjectEmitter().emit(ctx)
+    graph_plan = (ctx.project_config.output_dir / 'src' / 'graph_plan.h').read_text()
+    for unit in units:
+        col, row = unit['place']['col'], unit['place']['row']
+        assert f"location<adf::buffer>(self.{unit['name']}) = {{ adf::address({col}, {row}, 0)," in graph_plan
+
+
+def test_two_units_stacked_in_one_column_are_refused(tmp_path):
+    """Both units' 12 streams up one column, as the AIE compiler once stacked them in its two memory-tile rows: past
+    its north ports, the AIE router fails, and so does the route check."""
+    ctx = lower(_fanned_out(), tmp_path, DIRECTIVES, part=AIE_MLV2_PART)
+    first, second = _units(ctx)
+    second['place'] = {**first['place'], 'row': 1 - first['place']['row']}
+    with pytest.raises(ConfigRefused, match='north'):
+        verify_stream_routes(ctx)
+
+
+def test_buffers_whose_places_do_not_route_are_left_to_the_aie_compiler(tmp_path, monkeypatch):
+    """With 3 north ports a column, no memory tile carries a unit's 6 readers: the pass pins no buffer, as before it."""
+    ctx = lower(_fanned_out(), tmp_path, DIRECTIVES, part=AIE_MLV2_PART)
+    monkeypatch.setitem(ctx.device.stream_switch_ports, 'North', 3)
+    assert not PlaceMemtileBuffers().transform(ctx)
+    assert all('place' not in b for b in ctx.ir.physical.plan['buffers'])
+
+
+def test_no_route_runs_along_the_memory_tiles_row():
+    """Memory tiles have no east or west links: a stream leaves its memory tile north, in its column."""
+    for route in _candidates((3, -1), (6, 2), None) + _candidates((6, 2), (3, -1), None):
+        assert all(row >= 0 or side in ('North', 'South') for _, row, side in route)
+    assert _candidates((3, -1), (6, 2), None)

@@ -39,6 +39,10 @@ struct graph_plan {
       {{ buf.readers|length if buf.readers|length > 0 else 1 }}
     );
     num_buffers(self.{{ buf.name }}) = {{ buf.num_buffers }};
+{% if buf.place %}
+    adf::location<adf::buffer>(self.{{ buf.name }}) = {
+      {%- for offset in buf.place.offsets %} adf::address({{ buf.place.col }}, {{ buf.place.row }}, {{ offset }}){{ "," if not loop.last }}{% endfor %} };
+{% endif %}
 
     {% for writer in buf.writers %}
     connect<>(self.{{ writer.source }}, self.{{ writer.target }});

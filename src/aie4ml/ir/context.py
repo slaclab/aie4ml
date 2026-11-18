@@ -38,6 +38,14 @@ class DmaSpec:
     zero_padding: bool
 
 
+@dataclass(frozen=True)
+class MemTileSpec:
+    """The memory tiles: their rows under the array, and each one's memory."""
+
+    rows: int
+    bytes: int
+
+
 @dataclass
 class DeviceSpec:
     """Model-level device specification published to passes: the facts aie_devices.json gives for a platform
@@ -80,6 +88,7 @@ class DeviceSpec:
     bram: Optional[RamPool]
     tile_dma: DmaSpec
     memtile_dma: Optional[DmaSpec]  # None without memory tiles
+    memtile: Optional[MemTileSpec]  # None without memory tiles
 
     @property
     def alternating_horizontal(self) -> bool:
@@ -153,6 +162,12 @@ class DeviceSpec:
             bram=pool('BlockRAM'),
             tile_dma=dma(require(require(cfg, 'Dma'), 'Tile')),
             memtile_dma=dma(cfg['Dma']['MemTile']) if 'MemTile' in cfg['Dma'] else None,
+            memtile=MemTileSpec(
+                rows=int(require(cfg, 'MemTileRows')),
+                bytes=int(require(cfg['MemTile'], 'Bytes')),
+            )
+            if 'MemTile' in cfg
+            else None,
         )
 
 

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from math import prod
 from typing import Any, Dict, List
@@ -11,6 +12,7 @@ from ...aie_types import AIEDataType
 from ...ir import get_backend_context
 from ...op_impls.common_types import PORT_KIND_STREAM
 from ...op_impls.utils import STORAGE_LAYOUT_LINEAR, StagingDescriptor, traversed_shape
+from ...op_impls.utils.precision import element_bytes
 from ...utils import sanitize_identifier
 from ..base import AIEPass
 from ..shared_buffer import DMA, SHARED_MEMORY, STREAM, hand_over_problem
@@ -24,6 +26,10 @@ from .collect import TransportCollector
 from .descriptors import describes_natural_order
 from .layout import host_layout, port_layout
 from .model import EdgeEntry
+
+#: The plan's endpoint names, as written here: a kernel graph's or memory-tile buffer's port, and a PLIO's.
+PORT = re.compile(r'^(?P<graph>\w+)\.(?P<group>\w+)\[(?P<port>\d+)\]$')
+PLIO = re.compile(r'^(ifm|ofm)\[\d+\]$')
 
 
 class CollectMemoryEntries(AIEPass):
@@ -320,6 +326,7 @@ class _MemoryPlanMaterializer:
             'dimension': box_shape,
             'num_buffers': 2,
             'ctype': element.c_type,
+            'bytes': prod(box_shape) * element_bytes(element),  # one copy's
             'writers': [],
             'readers': [],
             'tensor': entry.logical_tensor,

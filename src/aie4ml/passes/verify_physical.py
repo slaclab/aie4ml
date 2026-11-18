@@ -9,7 +9,6 @@ DMA access pattern. A kernel port's access pattern shapes every copy it sends, s
 
 from __future__ import annotations
 
-import re
 from collections import Counter, defaultdict
 from itertools import zip_longest
 
@@ -21,18 +20,17 @@ from ..utils import sanitize_identifier
 from .base import AIEPass
 from .shared_buffer import DMA, SHARED_MEMORY, hand_over_problem, placed_buffers, placed_locations, reached
 from .transport.dma_resources import KERNEL_BUFFERS, memtile_port_bds, pool_use, tile_port_bds
+from .transport.materialize import PORT
 from .transport.model import TransportUnit
-from .transport.routing import BELOW, port_tiles, route_overflow
+from .transport.routing import plan_streams, route_overflow
 
-_PORT = re.compile(r'^(?P<graph>\w+)\.(?P<group>\w+)\[(?P<port>\d+)\]$')
-_PLIO = re.compile(r'^(ifm|ofm)\[\d+\]$')
 #: Two kernel outputs DMA-broadcast to more common tiles than this swap their data (AIE-ML aiesim, Vitis 2026.1.1;
 #: x86sim exact): a toolchain fault. Two PLIOs' or memory tiles' broadcasts to 8 common tiles deliver exactly.
 BROADCAST_COMMON_TILES = 4
 
 
 def _port(endpoint: str, graphs):
-    match = _PORT.match(endpoint)
+    match = PORT.match(endpoint)
     if match is None or match['graph'] not in graphs:
         raise RuntimeError(f'physical plan endpoint {endpoint!r} names no placed kernel graph port.')
     return graphs[match['graph']], match['group'], int(match['port'])
@@ -78,7 +76,7 @@ def verify_physical(ctx) -> None:
     sends.update(writer['source'] for buffer in physical.plan.get('buffers', ()) for writer in buffer['writers'])
     sends.update(writer for merge in physical.plan.get('merges', ()) for writer in merge['writers'])
     for source, count in sends.items():
-        port = _PORT.match(source)
+        port = PORT.match(source)
         if count < 2 or port is None or port['graph'] not in graphs:
             continue
         walked = accessed & _kernel_ports(*_port(source, graphs), 'outputs')
@@ -91,7 +89,7 @@ def verify_physical(ctx) -> None:
             group, ports = inst.ports.inputs[item.tensor].group, inst.ports.inputs[item.tensor].count
             name = sanitize_identifier(inst.name)
             legs = [
-                e for e in edges if (end := _PORT.match(e['target'])) and (end['graph'], end['group']) == (name, group)
+                e for e in edges if (end := PORT.match(e['target'])) and (end['graph'], end['group']) == (name, group)
             ]
             if len(legs) != ports:
                 raise RuntimeError(
@@ -226,7 +224,7 @@ def verify_broadcasts(ctx) -> None:
     for edge in ctx.ir.physical.plan.get('direct_edges', ()):
         if edge.get('realization') != DMA:  # a kernel output's DMA copy, not a PLIO's
             continue
-        target = _PORT.match(edge['target'])
+        target = PORT.match(edge['target'])
         if target is None or target['graph'] not in graphs:
             continue
         inst, group, port = graphs[target['graph']], target['group'], int(target['port'])
@@ -272,47 +270,8 @@ def verify_tile_dma_channels(ctx, graphs, shared) -> None:
 
 
 def verify_stream_routes(ctx) -> None:
-    """Every stream within the switches' ports (`transport.routing`): each hand-over not in shared memory -- a DMA
-    between tiles, each memory-tile writer and reader, each merge writer, each PLIO -- from its source port to all its
-    targets."""
-    physical = ctx.ir.physical
-    graphs = {sanitize_identifier(inst.name): inst for inst in ctx.ir.execution}
-    buffers = {buffer['name'] for buffer in physical.plan.get('buffers', ())}
-
-    def tiles(endpoint: str, direction: str):
-        match = _PORT.match(endpoint)
-        if match is not None and match['graph'] in graphs:
-            inst, group, port = graphs[match['graph']], match['group'], int(match['port'])
-            binding = next(b for b in getattr(inst.ports, direction).values() if b.group == group)
-            if binding.kind == PORT_KIND_BUFFER:
-                return {(col, row) for col, row, _ in placed_locations(ctx, inst, group, port)}
-            placement = physical.placements[inst.name]
-            return port_tiles(inst, direction, group, port, int(placement['col']), int(placement['row']))
-        if _PLIO.match(endpoint) or (match is not None and match['graph'] in buffers):
-            return {BELOW}
-        raise RuntimeError(f'stream endpoint {endpoint!r} names no kernel graph, memory-tile buffer or PLIO port.')
-
-    streams = {}
-
-    def add(source: str, target: str) -> None:
-        if source not in streams:
-            origin = tiles(source, 'outputs')
-            if len(origin) != 1:
-                raise RuntimeError(f'{source}: one stream source on the tiles {sorted(origin)}.')
-            streams[source] = (next(iter(origin)), set())
-        streams[source][1].update(tiles(target, 'inputs'))
-
-    for edge in physical.plan.get('direct_edges', ()):
-        if edge.get('realization') != SHARED_MEMORY:
-            add(edge['source'], edge['target'])
-    for buffer in physical.plan.get('buffers', ()):
-        for port in (*buffer['writers'], *buffer['readers']):
-            add(port['source'], port['target'])
-    for merge in physical.plan.get('merges', ()):  # each writer's stream counted to every reader: an upper bound
-        for writer in merge['writers']:
-            for reader in merge['readers']:
-                add(writer, reader)
-    problem = route_overflow(streams, ctx.device.stream_switch_ports, ctx.device.columns)
+    """Every stream of the plan (`routing.plan_streams`) within the switches' ports."""
+    problem = route_overflow(plan_streams(ctx), ctx.device.stream_switch_ports, ctx.device.columns)
     if problem:
         raise ConfigRefused(f'stream routes: {problem}.')
 

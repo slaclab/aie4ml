@@ -1,7 +1,8 @@
 """Whether a design's streams fit the stream switches' ports (`DeviceSpec.stream_switch_ports`).
 
 Each hand-over not in shared memory is a stream holding a port on every switch link it crosses; past that, the AIE
-router fails. Memory tiles have no east or west links, so their streams enter through their column's north ports.
+router fails. Memory tiles have no east or west links, so their streams enter through their column's north ports: a
+placed memory tile is the tile (column, -1), its rows all one, as their streams share that column's links.
 """
 
 from __future__ import annotations
@@ -9,10 +10,12 @@ from __future__ import annotations
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 from ...op_impls.common_types import PORT_KIND_BUFFER
+from ...utils import sanitize_identifier
 from ..cpsat import cp_model
-from ..shared_buffer import pinned_locations
+from ..shared_buffer import SHARED_MEMORY, pinned_locations, placed_locations
+from .materialize import PLIO, PORT
 
-BELOW = None  # a memory tile or PLIO end
+BELOW = None  # a PLIO end, or a memory tile not placed yet
 
 Tile = Tuple[int, int]
 Link = Tuple[int, int, str]  # (column, row, side) of a switch, row -1 under the array
@@ -59,11 +62,15 @@ def _vertical(col: int, r1: int, r2: int):
 
 
 def _candidates(source, target, columns: Optional[int]) -> List[List[Link]]:
-    """A branch's candidate routes (`_routes`) within `columns`."""
-    return [r for r in _routes(source, target) if columns is None or all(0 <= c < columns for c, *_ in r)]
+    """A branch's candidate routes (`_routes`) within `columns`, none along the memory tiles' row."""
+    return [
+        r
+        for r in _routes(source, target)
+        if all((columns is None or 0 <= c < columns) and (row >= 0 or side in ('North', 'South')) for c, row, side in r)
+    ]
 
 
-def route(demand: Dict[Link, frozenset], stream, source, target, ports, columns: Optional[int] = None) -> List[Link]:
+def _route(demand: Dict[Link, frozenset], stream, source, target, ports, columns: Optional[int] = None) -> List[Link]:
     """Route one branch of `stream` into `demand` (each link's streams): of its candidate routes within `columns`, the
     one whose fullest link stays emptiest. A stream's branches share the links they cross."""
     chosen = min(
@@ -75,18 +82,27 @@ def route(demand: Dict[Link, frozenset], stream, source, target, ports, columns:
     return chosen
 
 
+def routed(
+    streams: Dict[object, Tuple[Optional[Tile], Iterable[Optional[Tile]]]], ports, columns: Optional[int] = None
+) -> Dict[Link, frozenset]:
+    """Each link's streams ({link: streams}) where each branch of `streams` ({stream: (source, targets)}) in turn takes
+    the route whose fullest link stays emptiest (`_route`)."""
+    demand: Dict[Link, frozenset] = {}
+    for stream, (source, targets) in streams.items():
+        for target in sorted(targets, key=str):
+            _route(demand, stream, source, target, ports, columns)
+    return demand
+
+
 def route_overflow(
     streams: Dict[object, Tuple[Optional[Tile], Iterable[Optional[Tile]]]], ports, columns: Optional[int] = None
 ) -> Optional[str]:
     """Why `streams` ({stream: (source, targets)}) need more ports on some link than it has, or None: each branch takes
     one of its candidate routes within `columns`, a stream's branches sharing the links they cross. Each branch first
-    takes the route whose fullest link stays emptiest (`route`), which fits most designs; where a link still overflows,
+    takes the route whose fullest link stays emptiest (`routed`), which fits most designs; where a link still overflows,
     CP-SAT decides whether any choice of routes fits, as the order of that greedy choice must not. Whatever fits
     routes, given memory tiles beside their readers."""
-    demand: Dict[Link, frozenset] = {}
-    for stream, (source, targets) in streams.items():
-        for target in sorted(targets, key=str):
-            route(demand, stream, source, target, ports, columns)
+    demand = routed(streams, ports, columns)
     over = sorted(((len(held), link) for link, held in demand.items() if len(held) > ports[link[2]]), reverse=True)
     if not over or _fits(streams, ports, columns):
         return None
@@ -122,3 +138,56 @@ def _fits(streams, ports, columns: Optional[int]) -> bool:
     solver = cp_model.CpSolver()
     solver.parameters.num_workers = 1  # a small model, decided the same way every run
     return solver.Solve(model) in (cp_model.OPTIMAL, cp_model.FEASIBLE)
+
+
+def memtile_tile(buffer, port: int, channels: int):
+    """The memory tile one port of a shared buffer streams from or to: its buffer's (`PlaceMemtileBuffers`), the ports
+    past a tile's DMA channels on the next tile's, as `dma_resources.pool_use` counts them; BELOW unplaced."""
+    place = buffer.get('place')
+    return BELOW if place is None else (int(place['col']) + port // channels, -1)
+
+
+def plan_streams(ctx) -> Dict[str, Tuple[Optional[Tile], Set[Optional[Tile]]]]:
+    """The physical plan's streams by source port -- each hand-over not in shared memory: a DMA between tiles, each
+    memory-tile writer and reader, each merge writer, each PLIO -- as (its tile, its targets' tiles)."""
+    physical = ctx.ir.physical
+    graphs = {sanitize_identifier(inst.name): inst for inst in ctx.ir.execution}
+    buffers = {buffer['name']: buffer for buffer in physical.plan.get('buffers', ())}
+    channels = ctx.device.memtile_dma.channels if ctx.device.memtile_dma else 0
+
+    def tiles(endpoint: str, direction: str):
+        match = PORT.match(endpoint)
+        if match is not None and match['graph'] in graphs:
+            inst, group, port = graphs[match['graph']], match['group'], int(match['port'])
+            binding = next(b for b in getattr(inst.ports, direction).values() if b.group == group)
+            if binding.kind == PORT_KIND_BUFFER:
+                return {(col, row) for col, row, _ in placed_locations(ctx, inst, group, port)}
+            placement = physical.placements[inst.name]
+            return port_tiles(inst, direction, group, port, int(placement['col']), int(placement['row']))
+        if match is not None and match['graph'] in buffers:
+            return {memtile_tile(buffers[match['graph']], int(match['port']), channels)}
+        if PLIO.match(endpoint):
+            return {BELOW}
+        raise RuntimeError(f'stream endpoint {endpoint!r} names no kernel graph, memory-tile buffer or PLIO port.')
+
+    streams = {}
+
+    def add(source: str, target: str) -> None:
+        if source not in streams:
+            origin = tiles(source, 'outputs')
+            if len(origin) != 1:
+                raise RuntimeError(f'{source}: one stream source on the tiles {sorted(origin, key=str)}.')
+            streams[source] = (next(iter(origin)), set())
+        streams[source][1].update(tiles(target, 'inputs'))
+
+    for edge in physical.plan.get('direct_edges', ()):
+        if edge.get('realization') != SHARED_MEMORY:
+            add(edge['source'], edge['target'])
+    for buffer in buffers.values():
+        for port in (*buffer['writers'], *buffer['readers']):
+            add(port['source'], port['target'])
+    for merge in physical.plan.get('merges', ()):  # each writer's stream counted to every reader: an upper bound
+        for writer in merge['writers']:
+            for reader in merge['readers']:
+                add(writer, reader)
+    return streams

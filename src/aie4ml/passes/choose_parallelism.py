@@ -40,13 +40,13 @@ from collections import defaultdict
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
+from ..cost.costs import costs
 from ..errors import ConfigRefused
 from ..ir import get_backend_context
 from ..ir.graph import ExecutionIR, ExecutionValue, OpNode
 from ..op_impls.family_registry import get_family_resolver_registry
 from .base import AIEPass, run_aie_passes
 from .cpsat import cp_model
-from .estimate import kernel_cycles, leg_cycles
 from .placement import (
     PlaceKernels,
     PlacementInfeasibleError,
@@ -476,6 +476,7 @@ class _Search:
         if self.builds < 1:
             raise ValueError(f'AIEConfig SearchBuilds={self.builds} must be positive.')
         device = ctx.device
+        self.costs = costs(device)  # the cycles designs are ranked by
         # the tiles kernels and their buffers may take: the placement region, and the column west and row south of
         # it where the device has them, which only buffers may use
         columns = int(device.columns - max(0, device.column_start - 1))
@@ -598,7 +599,7 @@ class _Search:
                 target = converter.outputs[0]
                 self.values.setdefault(target, ExecutionValue(target, producer=converter.name))
             tiles = sum(kernel.config.parallelism.tiles for kernel in kernels)
-            cycles = tuple(kernel_cycles(kernel, self.ctx.device) for kernel in kernels)
+            cycles = tuple(self.costs.cycles(kernel) for kernel in kernels)
             resolved = (tuple(kernels), tiles, cycles)
         except ConfigRefused as refusal:
             self.refusals[node.name][str(refusal)] += 1
@@ -716,7 +717,7 @@ class _Search:
                     for w, r in pairs
                 )
             own, shared = (
-                (leg.producer.tensor, *leg_cycles(leg, realization, sharing, execution, self.ctx.device))
+                (leg.producer.tensor, *self.costs.leg(leg, realization, sharing, execution))
                 for sharing in (False, True)
             )
             facts = _LegFacts(

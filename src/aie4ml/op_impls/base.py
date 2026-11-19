@@ -245,7 +245,7 @@ class OpImplVariant(ABC):
 
     def work(self, node: OpNode, config: Any) -> Optional[int]:
         """Multiply-accumulates one tile computes per call, padding included: the size of this stage by which designs
-        are compared (`estimate.kernel_cycles`). A proxy for time, not a measure of it. None for a variant that only
+        are compared (`analytic.kernel_cycles`). A proxy for time, not a measure of it. None for a variant that only
         moves data, which its loads alone estimate."""
         return None
 

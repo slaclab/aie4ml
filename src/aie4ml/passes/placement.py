@@ -10,11 +10,11 @@ from dataclasses import dataclass, field
 from functools import cached_property
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from ..cost.costs import costs
 from ..errors import ConfigRefused
 from ..ir import get_backend_context
 from ..op_impls.base import BufferLocation, StreamLocation
 from .base import AIEPass
-from .estimate import kernel_cycles, leg_cycles
 from .shared_buffer import port_reach, static_problem
 from .transport.collect import TransportCollector
 from .transport.model import Connection
@@ -54,7 +54,7 @@ class NodeSpec:
     rect: Rect
     anchor: Optional[Tuple[int, int]] = None  # local device coordinates
     outputs: frozenset = frozenset()  # its output port groups: their unshared buffers take an MM2S channel
-    cycles: int = 0  # one call of its kernels (`estimate.kernel_cycles`)
+    cycles: int = 0  # one call of its kernels (`Costs.cycles`)
     arrival: Tuple[int, int] = (0, 0)  # (latency, interval) of its slowest leg from the graph's inputs
     departure: Tuple[int, int] = (0, 0)  # the same of its legs to the graph's outputs
 
@@ -273,8 +273,8 @@ def _transport_entries(ctx) -> list:
 
 
 def _copy_cycles(ctx, entry, leg: Connection) -> Tuple[int, int]:
-    """(latency, interval) a classified leg takes where it is not one shared buffer (`estimate.leg_cycles`)."""
-    return leg_cycles(leg, entry.decision.realization, False, ctx.ir.execution, ctx.device)
+    """(latency, interval) a classified leg takes where it is not one shared buffer (`Costs.leg`)."""
+    return costs(ctx.device).leg(leg, entry.decision.realization, False, ctx.ir.execution)
 
 
 def _boundary_cycles(ctx, kernel_names: Sequence[str]) -> Dict[str, Tuple[Tuple[int, int], Tuple[int, int]]]:
@@ -440,6 +440,7 @@ def _build_graph(ctx, col_offset: int, row_offset: int) -> GraphSpec:
     names = [inst.name for inst in ctx.ir.execution]
     edges, below = _transport_edges(ctx, names)
     boundary = _boundary_cycles(ctx, names)
+    cost = costs(ctx.device)
     specs = {}
     for inst in ctx.ir.execution:
         placement_hint = _placement_hint(ctx, inst.node)
@@ -454,7 +455,7 @@ def _build_graph(ctx, col_offset: int, row_offset: int) -> GraphSpec:
             rect=instance_rect(inst, row_offset),
             anchor=anchor,
             outputs=frozenset(binding.group for binding in inst.ports.outputs.values()),
-            cycles=kernel_cycles(inst, ctx.device),
+            cycles=cost.cycles(inst),
             arrival=boundary[inst.name][0],
             departure=boundary[inst.name][1],
         )

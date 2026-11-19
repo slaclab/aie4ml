@@ -22,6 +22,7 @@
       "MaxMemTileOutPorts": 0,
       "CascadeLayout": "alternating_horizontal",
       "PLIOWidthBits": 128,
+      "PLIOsPerShim": {"Inputs": 2, "Outputs": 3},
       "StoreBytes": 32,
       "Dma": {
         "Tile": {"Bds": 16, "BdPools": 1, "Channels": 2, "Dimensions": 2, "ZeroPadding": false}
@@ -49,6 +50,7 @@
       "MaxMemTileOutPorts": 8,
       "CascadeLayout": "uniform_right",
       "PLIOWidthBits": 128,
+      "PLIOsPerShim": {"Inputs": 2, "Outputs": 3},
       "StoreBytes": 32,
       "Dma": {
         "Tile": {"Bds": 16, "BdPools": 1, "Channels": 2, "Dimensions": 3, "ZeroPadding": false},
@@ -78,6 +80,7 @@
       "MaxMemTileOutPorts": 8,
       "CascadeLayout": "uniform_right",
       "PLIOWidthBits": 128,
+      "PLIOsPerShim": {"Inputs": 2, "Outputs": 3},
       "StoreBytes": 64,
       "Dma": {
         "Tile": {"Bds": 16, "BdPools": 1, "Channels": 2, "Dimensions": 3, "ZeroPadding": false},
@@ -93,6 +96,7 @@
       "Columns": 50,
       "Rows": 8,
       "PLColumnStart": 6,
+      "PLColumnCount": 39,
       "RowStart": 0,
       "PLClockFreqMHz": 312.5
     },
@@ -102,6 +106,7 @@
       "Columns": 59,
       "Rows": 8,
       "PLColumnStart": 6,
+      "PLColumnCount": 47,
       "RowStart": 0,
       "PLClockFreqMHz": 312.5
     },
@@ -111,6 +116,7 @@
       "Columns": 38,
       "Rows": 8,
       "PLColumnStart": 5,
+      "PLColumnCount": 28,
       "RowStart": 0,
       "MemTileRows": 2,
       "PLClockFreqMHz": 312.5,
@@ -131,6 +137,7 @@
       "Columns": 36,
       "Rows": 4,
       "PLColumnStart": 4,
+      "PLColumnCount": 27,
       "RowStart": 0,
       "MemTileRows": 2,
       "PLClockFreqMHz": 312.5

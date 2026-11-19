@@ -1,11 +1,11 @@
-"""Memory-tile buffers placed by aie4ml (`PlaceMemtileBuffers`) and their streams routed from there."""
+"""Memory-tile buffers and PLIOs placed by aie4ml (`PlaceBelowArray`) and their streams routed from there."""
 
 from __future__ import annotations
 
 import numpy as np
 import pytest
 from aie4ml.errors import ConfigRefused
-from aie4ml.passes.transport import PlaceMemtileBuffers
+from aie4ml.passes.transport import PlaceBelowArray
 from aie4ml.passes.transport.routing import _candidates
 from aie4ml.passes.verify_physical import verify_stream_routes
 from aie4ml.writer import AIEProjectEmitter
@@ -72,16 +72,39 @@ def test_two_units_stacked_in_one_column_are_refused(tmp_path):
         verify_stream_routes(ctx)
 
 
-def test_buffers_whose_places_do_not_route_are_left_to_the_aie_compiler(tmp_path, monkeypatch):
-    """With 3 north ports a column, no memory tile carries a unit's 6 readers: the pass pins no buffer, as before it."""
+def test_buffers_no_placement_routes_refuse_the_design(tmp_path, monkeypatch):
+    """With 3 north ports a column and 1 south, no memory tile carries a unit's 6 readers, up its column or down to
+    the shim row: the design is refused, as the AIE compiler's placement would not route either."""
     ctx = lower(_fanned_out(), tmp_path, DIRECTIVES, part=AIE_MLV2_PART)
     monkeypatch.setitem(ctx.device.stream_switch_ports, 'North', 3)
-    assert not PlaceMemtileBuffers().transform(ctx)
-    assert all('place' not in b for b in ctx.ir.physical.plan['buffers'])
+    monkeypatch.setitem(ctx.device.stream_switch_ports, 'South', 1)
+    with pytest.raises(ConfigRefused, match='no placement'):
+        PlaceBelowArray().transform(ctx)
+
+
+def test_plios_take_pl_columns_within_their_shim_channels(tmp_path, monkeypatch):
+    """Each PLIO is pinned to a column with a PL interface, no more in a column than its shim carries (two 128-bit
+    PLIOs in: past that, 'UDM Placer Did NOT Finish Successfully'); with one a column, they spread."""
+    ctx = lower(_fanned_out(), tmp_path, DIRECTIVES, part=AIE_MLV2_PART)
+    plan, device = ctx.ir.physical.plan, ctx.device
+    inputs = plan['plio_columns']['ifm']
+    assert len(inputs) == plan['graph_input_count'] > 1
+    assert all(col in device.pl_columns for col in inputs + plan['plio_columns']['ofm'])
+    assert max(inputs.count(col) for col in inputs) <= device.plios_per_shim['inputs']
+    AIEProjectEmitter().emit(ctx)
+    app = (ctx.project_config.output_dir / 'app.cpp').read_text()
+    for port, col in enumerate(inputs):
+        assert f'location<PLIO>(plio_data[{port}]) = shim({col});' in app
+    monkeypatch.setitem(ctx.device.plios_per_shim, 'inputs', 1)
+    PlaceBelowArray().transform(ctx)
+    inputs = plan['plio_columns']['ifm']
+    assert len(set(inputs)) == len(inputs)
 
 
 def test_no_route_runs_along_the_memory_tiles_row():
-    """Memory tiles have no east or west links: a stream leaves its memory tile north, in its column."""
-    for route in _candidates((3, -1), (6, 2), None) + _candidates((6, 2), (3, -1), None):
-        assert all(row >= 0 or side in ('North', 'South') for _, row, side in route)
-    assert _candidates((3, -1), (6, 2), None)
+    """Memory tiles have no east or west links: a stream leaves its memory tile up its column, or down it and across
+    the shim row."""
+    routes = _candidates((3, -1), (6, 2), None) + _candidates((6, 2), (3, -1), None)
+    for route in routes:
+        assert all(row != -1 or side in ('North', 'South') for _, row, side in route)
+    assert {row for route in routes for _, row, side in route if side in ('East', 'West')} == {-2, 2}

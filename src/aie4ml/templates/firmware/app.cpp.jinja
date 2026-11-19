@@ -77,6 +77,12 @@ public:
       );
       connect<>(dut.ofm[ch], plio_ofm[ch].in[0]);
     }
+{% for col in graph_plan.plio_columns.ifm %}
+    location<PLIO>(plio_data[{{ loop.index0 }}]) = shim({{ col }});
+{% endfor %}
+{% for col in graph_plan.plio_columns.ofm %}
+    location<PLIO>(plio_ofm[{{ loop.index0 }}]) = shim({{ col }});
+{% endfor %}
   }
 };
 

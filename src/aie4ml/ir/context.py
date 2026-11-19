@@ -59,6 +59,8 @@ class DeviceSpec:
     rows: int
     column_start: int  # the placement region's first column
     preferred_column_start: int  # the first column with a PL interface: placement packs the layout east from it
+    pl_columns: range  # the array's columns whose shim tile has a PL interface, a PLIO's
+    plios_per_shim: Dict[str, int]  # PLIOs one shim tile carries each way ('inputs', 'outputs')
     row_start: int
     plio_width_bits: int
     core_stream_inputs: int
@@ -136,6 +138,13 @@ class DeviceSpec:
             # interface, where the PLIOs sit next to the kernels.
             column_start=int(cfg.get('ColumnStart', 1)),
             preferred_column_start=int(cfg['ColumnStart'] if 'ColumnStart' in cfg else require(cfg, 'PLColumnStart')),
+            pl_columns=range(
+                int(require(cfg, 'PLColumnStart')),
+                min(int(cfg['PLColumnStart']) + int(require(cfg, 'PLColumnCount')), int(cfg['Columns'])),
+            ),
+            plios_per_shim={
+                kind.lower(): int(require(require(cfg, 'PLIOsPerShim'), kind)) for kind in ('Inputs', 'Outputs')
+            },
             row_start=int(require(cfg, 'RowStart')),
             plio_width_bits=int(require(cfg, 'PLIOWidthBits')),
             core_stream_inputs=int(require(cfg, 'CoreStreamInputs')),

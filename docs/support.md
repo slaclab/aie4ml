@@ -29,8 +29,9 @@ or south; east on AIE odd rows), and decides which hand-overs to share: it solve
 and the hand-overs a DMA copies, then the layout. Each solve takes up to `PlacerTime` (default 400) of the solver's
 deterministic time units (about a second of one worker's search each), and as many seconds at most; a rerun may return
 another placement ranking alike. Each memory-tile buffer then takes a memory tile of its own beside the tiles it
-streams to and from, where its streams leave the memory tiles within their column's ports; where those places do not
-route, the AIE compiler places every memory-tile buffer itself.
+streams to and from, and each PLIO a column with a PL interface, at most two in and three out a column; all are placed
+at once with a route for each of their streams within the switches' ports, and pinned. Where no placement fits, the
+design is refused and the search builds the next.
 
 The search builds designs in the order of their best case -- every hand-over some placement can share taken as shared
 -- until none left can beat the best placed one, which then is the best there is (`proven`). Whether hand-overs some

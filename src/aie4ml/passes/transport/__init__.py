@@ -1,10 +1,10 @@
 """Transport planning, legalization, and physical materialization."""
 
+from .below_placement import PlaceBelowArray
 from .classify import ClassifyTransportEntries
 from .fanout import LegalizeFanoutEntries
 from .materialize import CollectMemoryEntries, MaterializeMemoryPlan
 from .memtile import LegalizeMemtilePortLimits
-from .memtile_placement import PlaceMemtileBuffers
 from .model import Connection, EdgeEntry, Endpoint, TransportDecision, TransportUnit
 
 __all__ = [
@@ -16,7 +16,7 @@ __all__ = [
     'LegalizeFanoutEntries',
     'LegalizeMemtilePortLimits',
     'MaterializeMemoryPlan',
-    'PlaceMemtileBuffers',
+    'PlaceBelowArray',
     'TransportDecision',
     'TransportUnit',
 ]

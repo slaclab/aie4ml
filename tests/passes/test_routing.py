@@ -35,6 +35,15 @@ def test_a_broadcast_holds_one_port_per_link():
     assert 'needs 7 streams north' in route_overflow(streams, PORTS, 1)
 
 
+def test_a_memory_tile_takes_streams_from_the_shim_row_too():
+    """Writers east of a memory tile's column: four enter it from the array above and four come up from the shim
+    row, across its four west ports, as the AIE compiler routes some of every server build's memory-tile writers."""
+    streams = {i: ((5 + i // 4, i % 4), [(0, -1)]) for i in range(8)}
+    assert route_overflow(streams, PORTS, COLUMNS) is None
+    streams[8] = ((7, 0), [(0, -1)])
+    assert 'needs 5 streams south' in route_overflow(streams, PORTS, COLUMNS)
+
+
 def test_routes_are_chosen_together_not_one_by_one():
     """Two streams from tile (0, 0), one link port each way: taking A's first route east leaves B, east on the same
     row, none; north then east leaves it free. Whether streams fit does not depend on the order they are listed in."""

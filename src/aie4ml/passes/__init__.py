@@ -19,7 +19,7 @@ from .transport import (
     LegalizeFanoutEntries,
     LegalizeMemtilePortLimits,
     MaterializeMemoryPlan,
-    PlaceMemtileBuffers,
+    PlaceBelowArray,
 )
 from .verify_physical import VerifyPhysicalPlan
 
@@ -45,5 +45,5 @@ __all__ = [
     'CollectMemoryEntries',
     'ClassifyTransportEntries',
     'MaterializeMemoryPlan',
-    'PlaceMemtileBuffers',
+    'PlaceBelowArray',
 ]

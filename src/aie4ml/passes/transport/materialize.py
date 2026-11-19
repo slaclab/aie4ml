@@ -29,7 +29,7 @@ from .model import EdgeEntry
 
 #: The plan's endpoint names, as written here: a kernel graph's or memory-tile buffer's port, and a PLIO's.
 PORT = re.compile(r'^(?P<graph>\w+)\.(?P<group>\w+)\[(?P<port>\d+)\]$')
-PLIO = re.compile(r'^(ifm|ofm)\[\d+\]$')
+PLIO = re.compile(r'^(?P<name>ifm|ofm)\[(?P<port>\d+)\]$')
 
 
 class CollectMemoryEntries(AIEPass):

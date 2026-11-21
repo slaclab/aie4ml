@@ -38,7 +38,9 @@ The search builds designs in the order of their best case -- every hand-over som
 placement shares each can all be shared at once only placement tells, so on a crowded array many designs may rank
 better than they place: at most `SearchBuilds` designs are built (default 4), and the best of them is kept, not proven
 the best. A design placement finds no placement for within its time is cut as one it cannot place, and the design
-kept is then not proven the best.
+kept is then not proven the best. A rewrite that pays only in some designs (an attention head absorbing its
+projections) is searched with and without, the designs of both graphs built in this one order, each graph within
+its own builds.
 
 A layer's split can be fixed per layer (`LayerDirectives` in the ONNX config, or the hls4ml layer config); the
 compiler keeps what is given and chooses the rest:

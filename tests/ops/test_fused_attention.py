@@ -12,6 +12,7 @@ from aie4ml import design_directives, from_onnx
 from aie4ml.errors import ConfigRefused
 from aie4ml.ir.graph import input_tensor_for_role
 from aie4ml.op_impls.families.attention.common import RECIP_TABLE, THETA_SHIFT
+from aie4ml.passes import choose_parallelism
 from helpers import (
     TensorProto,
     config_of,
@@ -186,6 +187,21 @@ def test_a_rerun_keeps_the_directives_set_on_an_absorbed_head(tmp_path):
     model.run_pipeline()
     par = config_of(model.context, 'attn_aie').parallelism
     assert (par.cas_num, par.cas_length) == (4, 1)
+
+
+def test_the_graph_as_given_and_with_its_projections_absorbed_build_in_one_order(tmp_path, monkeypatch):
+    """The designs of both graphs are built in the order of their bounds, whichever graph each is of, and counted
+    together."""
+    bounds, build = [], choose_parallelism._Search.build
+
+    def record(self, bound, picks, best):
+        bounds.append(self.rank(bound))
+        return build(self, bound, picks, best)
+
+    monkeypatch.setattr(choose_parallelism._Search, 'build', record)
+    ctx = lower(_head(32, 16), tmp_path, part=AIE_ML, aie_config={'Optimize': 'latency'})
+    assert ctx.ir.optimizer['rewrites'] == ['absorb_projections']
+    assert bounds == sorted(bounds) and ctx.ir.optimizer['designs_tried'] == len(bounds)
 
 
 def test_a_dense_padded_head_dimension_hands_over_directly(tmp_path):

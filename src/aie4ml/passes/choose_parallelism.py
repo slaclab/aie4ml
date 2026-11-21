@@ -24,8 +24,10 @@ for the graph, not per layer: one search with every layer's own microtile, and o
 (`_block_heights`), each layer offering it taking it -- none repeating another's constraint program. Their designs are
 built in one order, of their bounds (`_best_buildable`).
 
-A rewrite that pays only in some designs (`pipeline.SEARCHED_REWRITES`) is searched with and without, the better design
-kept (`ctx.ir.optimizer['rewrites']`); the graph before it stays in `ctx.ir.plain` for a rerun.
+A rewrite that pays only in some designs (`pipeline.SEARCHED_REWRITES`) is searched with and without, the designs of
+both graphs built in that one order, each graph within its own AIEConfig SearchBuilds, so a graph none of whose designs
+ranks better than one built builds none (`ctx.ir.optimizer['rewrites']` names the graph kept); the graph before it
+stays in `ctx.ir.plain` for a rerun.
 """
 
 from __future__ import annotations
@@ -309,9 +311,8 @@ def _refuse_unfused(ctx) -> None:
         )
 
 
-def _best_design(ctx, mode: str, max_tiles: int) -> Tuple['_Search', '_Design', Any]:
-    """The best design of the graph in `ctx` the rest of the pipeline builds, of a search per block height: its
-    search, the design and the context it was built in (`_best_buildable`)."""
+def _searches(ctx, mode: str, max_tiles: int) -> List['_Search']:
+    """The searches of the graph in `ctx`, one per block height none of the others repeats (`_block_heights`)."""
     shared = _Shared(logical_values(ctx.ir.logical))
     searches, programs, refusal = [], [], None
     for height in (None, *_block_heights(ctx)):
@@ -329,7 +330,7 @@ def _best_design(ctx, mode: str, max_tiles: int) -> Tuple['_Search', '_Design', 
             programs.append(program)
     if not searches:
         raise refusal
-    return _best_buildable(searches)
+    return searches
 
 
 def _block_heights(ctx) -> List[int]:
@@ -384,24 +385,26 @@ class ChooseParallelism(AIEPass):
             trial = copy.deepcopy(ctx)
             if rewrite(trial):
                 graphs.append((trial, (rewrite.__name__,)))
-        found, failures = [], []
+        searched, failures = [], []  # each graph's searches, or why it has none
         for graph, rewrites in graphs:
             try:
-                found.append((graph, rewrites, *_best_design(graph, mode, max_tiles)))
-            except (ConfigRefused, SearchLimit) as failure:
+                searched.append((graph, rewrites, _searches(graph, mode, max_tiles)))
+            except ConfigRefused as failure:
                 failures.append((rewrites, failure))
-        if not found:
+        if not searched:
             (_, first), *rest = failures
             if not rest:
                 raise first
             lines = [str(first), *(f'With {", ".join(rewrites)}: {failure}' for rewrites, failure in rest)]
             raise type(first)('\n'.join(lines)) from first
-        graph, rewrites, search, design, built = min(found, key=lambda f: f[2].rank(f[3]))  # the plain graph on a tie
+        # the plain graph's on a tie, its searches first
+        search, design, built = _best_buildable([search for _, _, searches in searched for search in searches])
+        graph, rewrites = next((graph, rewrites) for graph, rewrites, _ in searched if graph is search.ctx)
         if graph is not ctx:
             ctx.ir.plain, ctx.ir.logical = ctx.ir.logical, graph.ir.logical
-        shared = search.shared
-        tried = sum(f[2].shared.built for f in found)
-        doubts = list(dict.fromkeys(shared.doubts))  # each reason once
+        shareds = [searches[0].shared for _, _, searches in searched]  # each graph's
+        tried = sum(shared.built for shared in shareds)
+        doubts = list(dict.fromkeys(doubt for shared in shareds for doubt in shared.doubts))  # each reason once
         print(
             f'[aie4ml] Design found: {design.tiles} AIE tiles, the best of {tried} built'
             f'{"" if not doubts else ", not proven the best: " + doubts[0]}.',
@@ -461,7 +464,7 @@ class _Search:
         self.max_tiles = max_tiles
         # the solver's deterministic time per solve, in its own units (about a second of one worker's search each)
         self.search_time = float(ctx.aie_config.get('SearchTime', 300))
-        # the designs the searches of one graph build at most (`_best_design`): placement alone tells hand-overs some
+        # the designs the searches of one graph build at most (`_best_buildable`): placement alone tells hand-overs some
         # placement shares each from those it shares together, so a bound may rank many designs better than they place
         self.builds = int(ctx.aie_config.get('SearchBuilds', 4))
         if self.builds < 1:
@@ -1285,12 +1288,13 @@ class _Search:
 def _best_buildable(searches: List[_Search]) -> Tuple[_Search, _Design, Any]:
     """The best-ranked design the rest of the pipeline builds, of any of `searches`: its search, the design as placed
     (`_Search._as_placed`) and the context it was built in. Designs are built in the order of their bounds, whichever
-    search they are of, until the next ranks no better than the best built, which no design left can then beat.
+    search -- of a block height, of a graph -- they are of, until the next ranks no better than the best built, which
+    no design left can then beat; the searches of a graph that built AIEConfig SearchBuilds designs build no more.
     The designs cut since a search solved only tighten its constraint program, so its best design left ranks no better
     than the one its last solve found, the floor it is ranked by: a search solves again only where its floor ranks it
     nearest and the designs built may have changed its best (`_Search.fresh`)."""
     searches = list(searches)
-    shared, builds = searches[0].shared, searches[0].builds
+    builds = searches[0].builds
     left: Dict[_Search, Optional[tuple]] = {}  # by search: its best design left (`_Search.bound`), not built yet
     floors: Dict[_Search, tuple] = {}  # by search: the rank of its last solve's design
     nothing = (math.inf,)  # the rank of no design, past every design's
@@ -1302,12 +1306,13 @@ def _best_buildable(searches: List[_Search]) -> Tuple[_Search, _Design, Any]:
             if floors[search] == nothing or (best is not None and floors[search] >= search.rank(best[1])):
                 break  # no design left ranks better
             if search in left and search.fresh(left[search]):
-                if shared.built == builds:
+                shared = search.shared  # its graph's
+                if shared.built == builds:  # a better design of the graph may exist
                     failure = search._failure(f'search limit: {builds} designs built (AIEConfig SearchBuilds)')
-                    if best is None:
-                        raise SearchLimit(failure)
                     shared.doubts.append(failure.splitlines()[0])
-                    break
+                    limit = limit or SearchLimit(failure)
+                    searches = [other for other in searches if other.shared is not shared]
+                    continue
                 design, picks = left.pop(search)
                 found = search.build(design, picks, None if best is None else search.rank(best[1]))
                 if found is not None and (best is None or search.rank(found[0]) < search.rank(best[1])):
@@ -1316,7 +1321,7 @@ def _best_buildable(searches: List[_Search]) -> Tuple[_Search, _Design, Any]:
         try:
             found = search.bound()
         except SearchLimit as failure:  # a better design of its may exist
-            shared.doubts.append(str(failure).splitlines()[0])
+            search.shared.doubts.append(str(failure).splitlines()[0])
             limit = limit or failure
             searches.remove(search)
             continue

@@ -7,6 +7,11 @@ from aie4ml.op_impls.utils import TraversalStep
 from aie4ml.passes.transport.dma_resources import memtile_port_bds, pool_use, tile_port_bds
 
 AIE_ML, AIE_MLV2 = 'AIE-ML', 'AIE-MLV2'
+PARTS = {AIE_ML: 'xilinx_vek280_base_202610_1', AIE_MLV2: 'vek385_base', 'AIE': 'xcvp2802-vsva5601-2MHP-e-S'}
+
+
+def _device(generation):
+    return resolve_device(PARTS[generation], {})[0]
 
 
 def _walk(tile, extent, boundary=None, offset=(0, 0)):
@@ -62,12 +67,12 @@ MEASURED_FRAMES = [
 
 @pytest.mark.parametrize('generation, walk, bds', MEASURED + MEASURED_FRAMES)
 def test_a_memory_tile_port_costs_two_bds_per_run_of_its_stream(generation, walk, bds):
-    assert memtile_port_bds(walk, 2, generation, 'port') == bds
+    assert memtile_port_bds(walk, 2, _device(generation).memtile_dma, 'port') == bds
 
 
 def test_a_padded_walk_of_higher_rank_is_refused_as_unmeasured():
     with pytest.raises(ConfigRefused, match='no measured BD cost'):
-        memtile_port_bds(_frame_walk(24, 10, boundary=(8, 16, 8, 1)), 2, AIE_ML, 'port')
+        memtile_port_bds(_frame_walk(24, 10, boundary=(8, 16, 8, 1)), 2, _device(AIE_ML).memtile_dma, 'port')
 
 
 def test_channels_draw_from_the_pool_of_their_parity():
@@ -88,9 +93,9 @@ def test_a_compute_tile_port_repeats_its_bd_for_every_loop_past_the_dma_dimensio
     def walk(*wraps):
         return {'tile_traversal': [TraversalStep(d, 1, w) for d, w in enumerate(wraps)]}
 
-    assert tile_port_bds(None, 2, dma, AIE_ML, 8) == 2  # linear
-    assert tile_port_bds(walk(8, 4, 1), 2, dma, AIE_ML, 8) == 2  # the chunk and two loops: one BD per buffer (measured)
-    assert tile_port_bds(walk(8, 4, 2), 2, dma, AIE_ML, 8) == 4  # a third loop of 2 repeats it (measured)
+    assert tile_port_bds(None, 2, dma, 8) == 2  # linear
+    assert tile_port_bds(walk(8, 4, 1), 2, dma, 8) == 2  # the chunk and two loops: one BD per buffer (measured)
+    assert tile_port_bds(walk(8, 4, 2), 2, dma, 8) == 4  # a third loop of 2 repeats it (measured)
 
 
 # (access, chunk of int8 elements, loops innermost first, BDs the AIE1 compiler allocated for the port's two buffers)
@@ -111,4 +116,4 @@ def test_an_aie1_tile_port_walks_one_loop_per_bd_but_an_output_word_walks_two(ac
         'tiling_dimension': [chunk, 1, 1],
         'tile_traversal': [TraversalStep(d, 1, w) for d, w in enumerate(wraps)],
     }
-    assert tile_port_bds(walk, 2, dma, 'AIE', 8) == bds
+    assert tile_port_bds(walk, 2, dma, 8) == bds

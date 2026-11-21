@@ -28,14 +28,21 @@ class RamPool:
 @dataclass(frozen=True)
 class DmaSpec:
     """One kind of DMA, as its architecture manual documents it: its buffer descriptors, split into pools by
-    channel parity when `bd_pools` is 2, its channels each way (S2MM in, MM2S out), the axes one BD walks, and
-    whether it fills zeros past the data."""
+    channel parity when `bd_pools` is 2, its channels each way (S2MM in, MM2S out), the axes one BD walks, whether it
+    fills zeros past the data, and the word it moves. Then what the manuals do not list, as the AIE compiler (Vitis
+    2026.1.1) was measured to program it: a compute tile's, whether a kernel output's chunk of one word takes no BD
+    dimension of its own; a memory tile's, the most zero tiles a BD folds into its padding and the dimensions it pads.
+    None where the kind has no such field."""
 
     bds: int
     bd_pools: int
     channels: int
     dimensions: int
     zero_padding: bool
+    word_bits: int
+    word_chunk_folds: Optional[bool] = None
+    pad_fold_tiles: Optional[int] = None
+    pad_dimensions: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -111,13 +118,22 @@ class DeviceSpec:
         if generation not in ('AIE', 'AIE-ML', 'AIE-MLV2'):
             raise ValueError(f'Unknown AIE generation {generation!r}; expected "AIE", "AIE-ML" or "AIE-MLV2".')
 
-        def dma(entry: Dict[str, Any]) -> DmaSpec:
+        def dma(entry: Dict[str, Any], memtile: bool) -> DmaSpec:
+            if memtile:
+                kind = {
+                    'pad_fold_tiles': int(require(entry, 'PadFoldTiles')),
+                    'pad_dimensions': int(require(entry, 'PadDimensions')),
+                }
+            else:
+                kind = {'word_chunk_folds': bool(require(entry, 'WordChunkFolds'))}
             return DmaSpec(
                 bds=int(require(entry, 'Bds')),
                 bd_pools=int(require(entry, 'BdPools')),
                 channels=int(require(entry, 'Channels')),
                 dimensions=int(require(entry, 'Dimensions')),
                 zero_padding=bool(require(entry, 'ZeroPadding')),
+                word_bits=int(require(entry, 'WordBits')),
+                **kind,
             )
 
         def pool(key: str) -> Optional[RamPool]:
@@ -169,8 +185,8 @@ class DeviceSpec:
             aie_compiler_target=compiler_target,
             uram=pool('UltraRAM'),
             bram=pool('BlockRAM'),
-            tile_dma=dma(require(require(cfg, 'Dma'), 'Tile')),
-            memtile_dma=dma(cfg['Dma']['MemTile']) if 'MemTile' in cfg['Dma'] else None,
+            tile_dma=dma(require(require(cfg, 'Dma'), 'Tile'), memtile=False),
+            memtile_dma=dma(cfg['Dma']['MemTile'], memtile=True) if 'MemTile' in cfg['Dma'] else None,
             memtile=MemTileSpec(
                 rows=int(require(cfg, 'MemTileRows')),
                 bytes=int(require(cfg['MemTile'], 'Bytes')),

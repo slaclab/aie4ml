@@ -25,7 +25,8 @@
       "PLIOsPerShim": {"Inputs": 2, "Outputs": 3},
       "StoreBytes": 32,
       "Dma": {
-        "Tile": {"Bds": 16, "BdPools": 1, "Channels": 2, "Dimensions": 2, "ZeroPadding": false}
+        "Tile": {"Bds": 16, "BdPools": 1, "Channels": 2, "Dimensions": 2, "ZeroPadding": false, "WordBits": 32,
+                 "WordChunkFolds": true}
       }
     },
     "AIE-ML": {
@@ -53,8 +54,10 @@
       "PLIOsPerShim": {"Inputs": 2, "Outputs": 3},
       "StoreBytes": 32,
       "Dma": {
-        "Tile": {"Bds": 16, "BdPools": 1, "Channels": 2, "Dimensions": 3, "ZeroPadding": false},
-        "MemTile": {"Bds": 48, "BdPools": 2, "Channels": 6, "Dimensions": 4, "ZeroPadding": true}
+        "Tile": {"Bds": 16, "BdPools": 1, "Channels": 2, "Dimensions": 3, "ZeroPadding": false, "WordBits": 32,
+                 "WordChunkFolds": false},
+        "MemTile": {"Bds": 48, "BdPools": 2, "Channels": 6, "Dimensions": 4, "ZeroPadding": true, "WordBits": 32,
+                    "PadFoldTiles": 15, "PadDimensions": 3}
       },
       "MemTile": {"Bytes": 524288}
     },
@@ -83,8 +86,10 @@
       "PLIOsPerShim": {"Inputs": 2, "Outputs": 3},
       "StoreBytes": 64,
       "Dma": {
-        "Tile": {"Bds": 16, "BdPools": 1, "Channels": 2, "Dimensions": 3, "ZeroPadding": false},
-        "MemTile": {"Bds": 48, "BdPools": 2, "Channels": 6, "Dimensions": 4, "ZeroPadding": true}
+        "Tile": {"Bds": 16, "BdPools": 1, "Channels": 2, "Dimensions": 3, "ZeroPadding": false, "WordBits": 32,
+                 "WordChunkFolds": false},
+        "MemTile": {"Bds": 48, "BdPools": 2, "Channels": 6, "Dimensions": 4, "ZeroPadding": true, "WordBits": 32,
+                    "PadFoldTiles": 63, "PadDimensions": 3}
       },
       "MemTile": {"Bytes": 524288}
     }

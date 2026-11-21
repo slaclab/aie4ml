@@ -360,7 +360,7 @@ class _MemoryPlanMaterializer:
                     }
                 )
 
-        word = 32 // int(element.width)
+        word = int(self.ctx.device.memtile_dma.word_bits) // int(element.width)
         for slot, (port, staging, layout, zeros) in enumerate(readers):
             desc = {**staging, **layout.walk(box_start, box_shape, zero_padding=zeros, word=word)}
             if entry.consumers:
@@ -462,10 +462,10 @@ class _MemoryPlanMaterializer:
         return staging
 
     def _whole_beats(self, entry: EdgeEntry, tile: List[int], inner: int) -> List[int]:
-        """A memory tile's DMA moves whole 32-bit words and a PLIO whole beats, so a row that would end mid-word, or an
+        """A memory tile's DMA moves whole words and a PLIO whole beats, so a row that would end mid-word, or an
         inference mid-beat, moves padded: the DMA zero-fills past the boundary and the host trims."""
         width = int(self._graph_output_dtype(entry).width)
-        word, beat = 32 // width, int(self.ctx.device.plio_width_bits) // width
+        word, beat = int(self.ctx.device.memtile_dma.word_bits) // width, int(self.ctx.device.plio_width_bits) // width
         tile = [int(value) for value in tile]
         tile[inner] = -(-tile[inner] // word) * word
         if prod(tile) % beat:

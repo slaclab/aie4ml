@@ -164,12 +164,8 @@ def verify_dma_resources(ctx) -> None:
                 f"{buffer['name']}: a memory-tile buffer on {device.platform}, which has no memory tile."
             )
         count = int(buffer['num_buffers'])
-        writers = [
-            memtile_port_bds(w['descriptor'], count, device.generation, buffer['name']) for w in buffer['writers']
-        ]
-        readers = [
-            memtile_port_bds(r['descriptor'], count, device.generation, buffer['name']) for r in buffer['readers']
-        ]
+        writers = [memtile_port_bds(w['descriptor'], count, dma, buffer['name']) for w in buffer['writers']]
+        readers = [memtile_port_bds(r['descriptor'], count, dma, buffer['name']) for r in buffer['readers']]
         unused = [0] * dma.bd_pools
         tiles = zip_longest(pool_use(writers, dma), pool_use(readers, dma), fillvalue=unused)
         pools = [[w + r for w, r in zip(written, read)] for written, read in tiles]
@@ -210,7 +206,7 @@ def verify_dma_resources(ctx) -> None:
                         where = f'{name}.{endpoint}'
                         owner = owners[0] if len(owners) == 1 else owners[index]
                         used[owner] += tile_port_bds(
-                            accesses.get(where), KERNEL_BUFFERS, device.tile_dma, device.generation, element.width
+                            accesses.get(where), KERNEL_BUFFERS, device.tile_dma, element.width
                         )
     for owner, bds in used.items():
         if bds > device.tile_dma.bds:

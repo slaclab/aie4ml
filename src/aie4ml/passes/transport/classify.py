@@ -202,7 +202,7 @@ def _direct_boundary_failure(leg: Connection, execution, device) -> str | None:
         except ConfigRefused as refusal:
             return str(refusal)
         walk = None if describes_natural_order(access) else access
-        bds = tile_port_bds(walk, KERNEL_BUFFERS, device.tile_dma, device.generation, element.width)
+        bds = tile_port_bds(walk, KERNEL_BUFFERS, device.tile_dma, element.width)
         neighbours = _ports_beside(inst, endpoint.group, port)
         if bds + KERNEL_BUFFERS * neighbours > device.tile_dma.bds:
             return (

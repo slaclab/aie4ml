@@ -25,9 +25,6 @@ ROW_BANDS = ParallelismConfig(cas_num=1)
 TABLE_BYTES = 1024
 #: The exp table's last entry rounds to zero where 255 steps span this: 255 exp(-EXP_SPAN) < 1/2.
 EXP_SPAN = math.log(510)
-#: Cycles a key block's bias adds to its scores (its tile's transpose and shift into the accumulator), by bias width:
-#: AIE-ML profiles at 64 tokens.
-BIAS_BLOCK_CYCLES = {8: 0.5, 16: 3}
 #: What a stack bank keeps besides the stack and the tables: the kernel object and ADF's system data.
 KERNEL_BYTES = 1024
 #: The stack a tile spills, per head-dimension column: bytes per key and per model-dimension column (the projections'

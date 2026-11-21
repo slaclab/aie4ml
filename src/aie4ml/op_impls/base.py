@@ -245,8 +245,8 @@ class OpImplVariant(ABC):
 
     def work(self, node: OpNode, config: Any) -> Optional[int]:
         """Multiply-accumulates one tile computes per call, padding included: the size of this stage by which designs
-        are compared (`analytic.kernel_cycles`). A proxy for time, not a measure of it. None for a variant that only
-        moves data, which its loads alone estimate."""
+        are compared (`cost.analytic`). A proxy for time, not a measure of it. None where no such count times the
+        kernel: a variant that only moves data, which its loads estimate, or one the cost model fits."""
         return None
 
     def validate_ports(self, node: OpNode, ports: PortMap, device: Any) -> None:

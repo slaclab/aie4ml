@@ -62,6 +62,7 @@ class DeviceSpec:
     part: str  # the device part the platform, or the part named, resolves to
     generation: str
     pl_clock_mhz: float
+    aie_clock_mhz: float  # the AIE array clock the compiler builds the part at
     columns: int
     rows: int
     column_start: int  # the placement region's first column
@@ -90,6 +91,8 @@ class DeviceSpec:
     bank_count: int
     tile_mem_bytes: int
     cascade_layout: str
+    # Words in flight between cascaded cores: the sender's output FIFO and the receiver's input FIFO.
+    cascade_words_in_flight: int
     aie_compiler_target: str
     # The PL on-chip pools data movers stage in, where the catalog gives them; system planning picks the one
     # PLMemory selects.
@@ -147,6 +150,7 @@ class DeviceSpec:
             part=str(require(cfg, 'Part')),
             generation=generation,
             pl_clock_mhz=float(require(cfg, 'PLClockFreqMHz')),
+            aie_clock_mhz=float(require(cfg, 'AIEClockFreqMHz')),
             columns=int(require(cfg, 'Columns')),
             rows=int(require(cfg, 'Rows')),
             # A user's ColumnStart bounds the region. Otherwise it spans every column but 0 -- a kernel keeps
@@ -182,6 +186,9 @@ class DeviceSpec:
             bank_count=int(require(cfg, 'BankCount')),
             tile_mem_bytes=int(require(cfg, 'TileMemBytes')),
             cascade_layout=str(require(cfg, 'CascadeLayout')),
+            cascade_words_in_flight=sum(
+                int(require(cfg, key)) for key in ('CascadeOutputFifoDepth', 'CascadeInputFifoDepth')
+            ),
             aie_compiler_target=compiler_target,
             uram=pool('UltraRAM'),
             bram=pool('BlockRAM'),

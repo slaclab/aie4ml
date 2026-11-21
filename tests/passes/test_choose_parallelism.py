@@ -206,9 +206,9 @@ def test_a_design_placement_refuses_gives_way_to_the_next(tmp_path, monkeypatch)
     assert ctx.ir.optimizer['designs_tried'] == 2 == len(calls) - 1
 
 
-def test_designs_placement_finds_nothing_for_in_its_time_halve_the_fills_tried(tmp_path, monkeypatch):
-    """Placement runs out of time on every design of more than three tiles: the search halves the fills it tries
-    rather than stepping a tile at a time, and finds one within its builds, not proven the best."""
+def test_a_design_placement_finds_nothing_for_in_its_time_is_cut_unproven(tmp_path, monkeypatch):
+    """Placement runs out of time on every design of more than three tiles: each is cut with the designs placement
+    sees alike, and the search finds one within its builds, not proven the best."""
     place = placement.PlaceKernels.transform
 
     def time_out_when_full(self, ctx):
@@ -218,50 +218,46 @@ def test_designs_placement_finds_nothing_for_in_its_time_halve_the_fills_tried(t
         return place(self, ctx)
 
     monkeypatch.setattr(placement.PlaceKernels, 'transform', time_out_when_full)
-    ctx = lower(_wide_model(), tmp_path, part=PART, aie_config={'Optimize': 'throughput', 'MaxTiles': 8})
+    config = {'Optimize': 'throughput', 'MaxTiles': 8, 'SearchBuilds': 16}
+    ctx = lower(_wide_model(), tmp_path, part=PART, aie_config=config)
     assert ctx.ir.optimizer['tiles'] <= 3 and not ctx.ir.optimizer['proven']
-    assert any('were not all tried' in doubt for doubt in ctx.ir.optimizer['doubts'])
+    assert 'a design found no placement within AIEConfig PlacerTime' in ctx.ir.optimizer['doubts']
 
 
 class _Listed:
-    """A search (`choose_parallelism._Search`) over `designs`, (rank, fill) pairs best first, whose builds take the
-    next of the shared `outcomes`: the rank placed (None: no placement in time) and the fill tried from then on."""
+    """A search (`choose_parallelism._Search`) over `designs`, ranks best first, whose builds take the next of the
+    shared `outcomes`: the rank placed, or None for no placement."""
 
     builds = 10
 
     def __init__(self, shared, designs):
         self.shared, self.alternatives, self.designs, self.solves = shared, {}, list(designs), 0
 
-    def _fill(self, alternatives):
-        return self.shared.fill
-
     def bound(self):
         self.solves += 1
-        return next(((design, {}) for design in self.designs if design[1] <= self.shared.fill), None)
+        return next(((design, {}) for design in self.designs), None)
 
-    def fresh(self, found, fill):
-        now = self.shared.fill
-        return now <= fill and (found is None or found[0] in self.designs and found[0][1] <= now)
+    def fresh(self, found):
+        return found is None or found[0] in self.designs
 
     def rank(self, design):
-        return design[0]
+        return design
 
     def build(self, design, picks, best):
         self.designs.remove(design)
         self.shared.built += 1
-        placed, self.shared.fill = self.shared.outcomes.pop(0)
-        return None if placed is None else ((placed, design[1]), 'built')
+        placed = self.shared.outcomes.pop(0)
+        return None if placed is None else (placed, 'built')
 
 
 def test_a_search_solves_again_only_where_its_floor_ranks_it_nearest():
-    """A search's design found at a fill no smaller than now bounds its designs left: as the builds shrink the fills
-    and widen them again, the search behind is not solved again, and the design found is the one solving every
-    search after each build finds."""
-    shared = SimpleNamespace(built=0, doubts=[], fill=10, outcomes=[(None, 5), ((2,), 7)])
-    near = _Listed(shared, [((1,), 9), ((2,), 4), ((3,), 6)])
-    behind = _Listed(shared, [((4,), 8)])
+    """A search's last solve bounds its designs left: the search behind is solved once, and the builds stop where no
+    floor ranks better than the best built."""
+    shared = SimpleNamespace(built=0, doubts=[], outcomes=[None, (2,)])
+    near = _Listed(shared, [(1,), (2,), (3,)])
+    behind = _Listed(shared, [(4,)])
     search, design, _ = choose_parallelism._best_buildable([near, behind])
-    assert (search, design) == (near, ((2,), 4)) and (near.solves, behind.solves) == (3, 1)
+    assert (search, design) == (near, (2,)) and (near.solves, behind.solves) == (2, 1)
 
 
 def test_a_search_that_builds_nothing_says_whether_it_hit_a_limit(tmp_path, monkeypatch):

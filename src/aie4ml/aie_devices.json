@@ -103,7 +103,8 @@
       "PLColumnStart": 6,
       "PLColumnCount": 39,
       "RowStart": 0,
-      "PLClockFreqMHz": 312.5
+      "PLClockFreqMHz": 312.5,
+      "AIEClockFreqMHz": 1250
     },
     "xcvp2802-vsva5601-2MHP-e-S": {
       "DeviceName": "VP2802",
@@ -113,7 +114,8 @@
       "PLColumnStart": 6,
       "PLColumnCount": 47,
       "RowStart": 0,
-      "PLClockFreqMHz": 312.5
+      "PLClockFreqMHz": 312.5,
+      "AIEClockFreqMHz": 1250
     },
     "xcve2802-vsvh1760-2MP-e-S": {
       "DeviceName": "VE2802",
@@ -125,6 +127,7 @@
       "RowStart": 0,
       "MemTileRows": 2,
       "PLClockFreqMHz": 312.5,
+      "AIEClockFreqMHz": 1250,
       "BlockRAM": {
         "Blocks": 600,
         "Depth": 512,
@@ -145,7 +148,8 @@
       "PLColumnCount": 27,
       "RowStart": 0,
       "MemTileRows": 2,
-      "PLClockFreqMHz": 312.5
+      "PLClockFreqMHz": 312.5,
+      "AIEClockFreqMHz": 1250
     }
   },
   "platforms": {

@@ -12,6 +12,7 @@ from .fuse_ops import FuseOps
 from .pack import PackKernelArtifacts
 from .placement import PlaceKernels
 from .resolve import Resolve
+from .time_design import TimeDesign
 from .transport import (
     ClassifyTransportEntries,
     CollectMemoryEntries,
@@ -41,6 +42,7 @@ __all__ = [
     'LegalizeFanoutEntries',
     'LegalizeMemtilePortLimits',
     'Resolve',
+    'TimeDesign',
     'VerifyPhysicalPlan',
     'PackKernelArtifacts',
     'PlaceKernels',

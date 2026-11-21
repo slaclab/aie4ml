@@ -4,6 +4,7 @@ import math
 from typing import Any, ClassVar, Dict
 
 from ....aie_types import AIEDataType, FloatIntent
+from ....errors import ConfigRefused
 from ....ir.graph import OpNode, input_tensor_for_role
 from ...registry import register_variant
 from ...row_wise import RowWiseVariantBase, TiledRowWiseMixin
@@ -118,7 +119,7 @@ class _SoftmaxVariantBase(RowWiseVariantBase):
         vec_size = softmax_vec_size(precision['lhs'], device)
         microtile = self.resolve_microtile(node, directives, input_contracts)
         if microtile is None and full_inner % vec_size != 0:  # the tiled kernels check their microtile instead
-            raise ValueError(
+            raise ConfigRefused(
                 f'{node.name}: softmax axis length {full_inner} must be a multiple of vec_size={vec_size}; '
                 'pad the softmax dimension before lowering.'
             )

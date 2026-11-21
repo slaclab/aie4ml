@@ -30,8 +30,6 @@ class AttentionConfig:
     table_bank_bits: int
     #: each tile's stack: what its stack bank leaves
     stack_bytes: int
-    #: the core's peak int8 multiply-accumulates a cycle: the unit of `work`
-    int8_macs_per_cycle: int
     #: the logits' additive bias, 8 or 16 bits (0: none), which starts their accumulator shifted to the products'
     #: fixed point by bias_shift
     bias_bits: int

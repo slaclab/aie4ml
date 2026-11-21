@@ -9,7 +9,6 @@ from ...registry import register_variant
 from ...utils import ParallelismConfig, build_tensor_view
 from ..matmul.common import describe_outer_lhs_staging, describe_outer_output_staging
 from .common import (
-    BIAS_BLOCK_CYCLES,
     ROW_BANDS,
     attends,
     attention_params,
@@ -24,7 +23,6 @@ from .common import (
     stack_bytes,
     storage_precision,
     stored_microtile,
-    tokens_of,
 )
 from .config import AttentionConfig
 
@@ -87,7 +85,6 @@ class AttentionOpImplVariant(OpImplVariant):
             stack_bytes=stack_bytes(
                 node, device, 2 if cas_length == 1 else 1, spill_bytes(device, 'plain', cas_length, tokens, columns)
             ),
-            int8_macs_per_cycle=int(device.int8_macs_per_cycle),
         )
 
     def kernel_params(self, node: OpNode, config: AttentionConfig):
@@ -140,10 +137,6 @@ class AttentionOpImplVariant(OpImplVariant):
             locations.append(BufferLocation('out1', chain, cols[-1] + flow.output_col, chain, PING_PONG_BANKS))
         return tuple(locations)
 
-    def work(self, node: OpNode, config: AttentionConfig) -> int:
-        """A chain's slower tile's cycles per call (`attention_cycles`), as its core's multiply-accumulates."""
-        return attention_cycles(node, config) * config.int8_macs_per_cycle
-
 
 @register_variant
 class AttentionBiasOpImplVariant(AttentionOpImplVariant):
@@ -170,17 +163,3 @@ class AttentionBiasOpImplVariant(AttentionOpImplVariant):
     def buffer_locations(self, node: OpNode, config: AttentionConfig, anchor_row: int):
         """As AttentionOpImplVariant's, and a chain's rows of the bias as its queries (`bias_locations`)."""
         return (*super().buffer_locations(node, config, anchor_row), *bias_locations(config, anchor_row, 'in4'))
-
-
-def attention_cycles(node: OpNode, config: AttentionConfig) -> int:
-    """Cycles of a chain's slower tile per call: per query block, fitted to the kernels' AIE-ML profiles at 32 and 64
-    tokens, head dimensions 16 to 64."""
-    tokens = tokens_of(node)
-    par = config.parallelism
-    qb, kb, nj = tokens // par.cas_num // 8, tokens // 8, config.columns // 8
-    bias = kb * BIAS_BLOCK_CYCLES[config.bias_bits] if config.bias_bits else 0
-    if par.cas_length == 1:
-        block = 38 * kb + 12.3 * kb * nj + 21 + bias
-    else:  # the probabilities' tile or the values'
-        block = max(48 * kb + 6 * kb * nj - 50 + bias, 14 * kb * nj + 4 * nj + 10)
-    return round(25 + qb * block)

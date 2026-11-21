@@ -14,7 +14,6 @@ from ...utils import MicrotileShape, ParallelismConfig, align_up, build_tensor_v
 from ...utils.tiling import ROW_HEIGHTS
 from ..matmul.common import describe_outer_lhs_staging, describe_outer_output_staging
 from .common import (
-    BIAS_BLOCK_CYCLES,
     ROW_BANDS,
     TABLE_BYTES,
     attends,
@@ -93,7 +92,6 @@ class AttentionHeadOpImplVariant(OpImplVariant):
             **softmax_arithmetic(node, *fracs, int(out.precision.frac)),
             table_bank_bits=int(device.lookup_bank_bits),
             stack_bytes=stack,
-            int8_macs_per_cycle=int(device.int8_macs_per_cycle),
             model_dim=model_dim,
             out_columns=out_columns,
             looked_blocks=tokens // 8 if cas_length == 1 else tokens // 16,
@@ -158,19 +156,6 @@ class AttentionHeadOpImplVariant(OpImplVariant):
                     locations.append(BufferLocation('in1', p * halves + half, col, chain, banks, reader=(col, chain)))
             locations.append(BufferLocation('out1', chain, cols[-1] + flow.output_col, chain, PING_PONG_BANKS))
         return tuple(locations)
-
-    def work(self, node: OpNode, config: AttentionHeadConfig) -> int:
-        """The slower tile's cycles per call, its projections and its share of the attention, as its core's
-        multiply-accumulates: fitted to AIE-ML profiles at 32 and 64 tokens, model dimensions 32 and 64."""
-        par = config.parallelism
-        qb, kb = tokens_of(node) // par.cas_num // 8, tokens_of(node) // 8
-        panels = config.model_dim // 8 * config.columns // 8  # 8x8 tiles of one token block's projection
-        bias = qb * kb * BIAS_BLOCK_CYCLES[config.bias_bits] if config.bias_bits else 0  # on the first tile
-        if par.cas_length == 1:
-            cycles = 3.62 * (2 * kb + qb) * panels + 50.8 * qb * kb + bias
-        else:
-            cycles = 3.62 * (kb + qb) * panels + 37.4 * qb * kb + bias
-        return round(4.5 + cycles) * config.int8_macs_per_cycle
 
 
 @register_variant

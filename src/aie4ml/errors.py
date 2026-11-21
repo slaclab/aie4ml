@@ -6,3 +6,7 @@ class ConfigRefused(Exception):
     does not fit a tile's memory, or a design no placement or transport can build. Raised only where the refusal
     depends on the configuration chosen, so a search may try another; malformed IR and broken invariants raise
     ordinary errors."""
+
+
+class BuildFailed(RuntimeError):
+    """The AIE toolchain (Vitis, its simulator) failed to build or run a project aie4ml generated."""

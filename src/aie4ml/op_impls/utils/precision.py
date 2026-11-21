@@ -171,7 +171,7 @@ def resolve_operand_precision(node, device) -> tuple[Dict[str, AIEDataType], str
         return resolved, 'accfloat'
 
     if int(resolved['lhs'].width) <= 8 and int(resolved['rhs'].width) > 8:
-        raise RuntimeError(
+        raise NotImplementedError(
             f'{node.name}: unsupported int8 x int16 precision mix; its accumulator output shift '
             'may be negative, which the current kernels do not support.'
         )

@@ -478,9 +478,9 @@ def _build_graph(ctx, col_offset: int, row_offset: int) -> GraphSpec:
 class PlaceKernels(AIEPass):
     """
     Graph-aware AIE kernel placement: the placement the constraint solver (`placement_solver`) ranks best by the
-    design's ranking (`ranking.RANKING`, AIEConfig Optimize), deciding which hand-overs are one shared buffer. A
-    placement the IR already holds, with its estimate, is only laid out (`tidy_placement`), as the design search leaves
-    the design it keeps.
+    design's ranking (`ranking.RANKING`, AIEConfig Optimize), deciding which hand-overs are one shared buffer, then laid
+    out (`tidy_placement`): what the rest of the pipeline builds on, so a design the search tries is checked as it is
+    built. A placement the IR already holds -- the design the search kept, with its estimate -- stays as it is.
 
     Parameters
     ----------
@@ -524,23 +524,17 @@ class PlaceKernels(AIEPass):
                 f'the {device.columns}x{device.rows} AIE array.'
             )
 
+        if ctx.ir.physical.placements:  # the design search's: laid out in the trial that ran the rest of the pipeline
+            return False
         graph = _build_graph(ctx, col_offset, row_offset)
         if not graph.specs:
             return False
 
-        time, held = placer_time(ctx), ctx.ir.physical.placements
+        time = placer_time(ctx)
         first = int(device.preferred_column_start) - col_offset  # the layout packs from the PLIOs' columns
-        if not held:
-            order = RANKING[optimize_mode(ctx)]
-            placed, shares, estimate = solve_placement(graph, W, H, time, order, first, self._bound, self._beat)
-        else:
-            start = {
-                name: Placed(name, int(at['col']) - col_offset, int(at['row']) - row_offset, graph.specs[name].rect)
-                for name, at in held.items()
-            }
-            placed, shares, estimate = tidy_placement(
-                graph, W, H, self._lam, self._mu, first, time, start, ctx.ir.physical.estimate
-            )
+        order = RANKING[optimize_mode(ctx)]
+        solved, _, estimate = solve_placement(graph, W, H, time, order, first, self._bound, self._beat)
+        placed, shares, estimate = tidy_placement(graph, W, H, self._lam, self._mu, first, time, solved, estimate)
         buffers = _buffers(graph, placed, shares)
         placements = {
             name: {

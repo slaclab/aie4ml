@@ -20,6 +20,7 @@ from .passes import (
     PlaceBelowArray,
     PlaceKernels,
     Resolve,
+    TimeDesign,
     VerifyPhysicalPlan,
     absorb_projections,
 )
@@ -45,6 +46,7 @@ DEFAULT_PIPELINE = (
     ContiguousMemtileTiles,
     PlaceBelowArray,
     VerifyPhysicalPlan,
+    TimeDesign,
 )
 
 # Rewrites the design search weighs (ChooseParallelism): each graph is searched with and without it, and the better

@@ -1,0 +1,833 @@
+"""aie4ml-calibrate: variants' cost models on a device part, from kernels it generates, compiles and measures.
+
+    aie4ml-calibrate --target vek385_base --jobs 12 --threads 1 --only act_bits=8,weight_bits=8,out_bits=8 \\
+        --variant dense.b.r.v1,matmul.v1,softmax.hccs.i8.tiled.v1
+
+Run where Vitis is installed. Per variant it lowers every discrete choice of its op type's calibration space
+(aie4ml.cost.variants) at every shape point and chain length, finding the code groups they reach; per group and chain
+length it samples points far apart among those lowering accepts, inside the region, holding some out; compiles each
+kernel once while what it is compiled from stands (the evidence cache: its source, headers, options and parameter
+template; `Evidence.measured`), several designs to a compile; simulates a few for stalls; adds points where a
+loop class has no fit or its held-out kernels miss the `--gate`. Before any long build it checks the installed
+compiler's listings against the simulator. After the Dense variant it fits the target's boundary, cascade link and
+handoff setups through `estimate` on simulated single kernels, chains and the transport benchmarks
+(aie4ml.cost.transport); after every variant it writes the generation's artifact into the package (`ARTIFACTS`), so
+a run stopped early keeps the variants it finished.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import dataclasses
+import hashlib
+import itertools
+import json
+import math
+import os
+import shutil
+import signal
+import sys
+import warnings
+from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from functools import lru_cache
+from pathlib import Path
+from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+
+from ..device_catalog import resolve_device
+from ..errors import BuildFailed, ConfigRefused
+from ..op_impls.registry import get_op_impl_registry
+from ..passes.choose_parallelism import SearchLimit
+from ..utils import sanitize_identifier
+from . import transport
+from .costs import ARTIFACTS
+from .estimate import estimate
+from .listing import CHECKED, ScheduleUnavailable, compiler_version, loop_plan, wrapper_bundles
+from .probe import compiled_kernels, run_profile
+from .proxy import KernelProxy, _terms, _within, class_key, fitted, loop_class
+from .proxy import _model as _model_key
+from .specialization import compiled_from, installed_compiler, kernel_specialization, source_fingerprints
+from .variants import DESCRIPTORS
+
+# What lowering raises for a model it does not build: refused, not implemented, or past the design search's limit.
+UNBUILT = (ConfigRefused, NotImplementedError, SearchLimit)
+FIT, VALIDATE, GROW = 16, 4, 8  # points per group and chain length: first fit and validation, and more per round
+BATCH = 8  # compile-only designs a compile takes at once: 21 s a kernel, against 51 alone (AIE-MLv2)
+# Graph iterations simulated: their six output gaps hold whole periods of a pipeline whose outputs alternate every one,
+# two or three samples (ping-pong buffers), so their mean is the steady interval.
+ITERATIONS = 7
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--variant', required=True, help='variant ids, comma-separated, calibrated into one artifact')
+    parser.add_argument('--target', required=True, help='a device part or platform of aie_devices.json')
+    parser.add_argument('--region', default='', help='FEATURE=LEAST[,...]: where the compiled schedules are regular')
+    parser.add_argument('--only', default='', help='CHOICE=VALUE[,...]: calibrate only models making these choices')
+    parser.add_argument('--jobs', type=int, default=4, help='designs built at once')
+    parser.add_argument('--threads', type=int, default=2, help='compile threads per design')
+    parser.add_argument('--gate', type=float, default=0.10, help='largest relative error on validation kernels')
+    parser.add_argument(
+        '--rounds', type=int, default=6, help='rounds adding points; groups still over the gate are left out'
+    )
+    parser.add_argument('--workdir', type=Path, default=Path.home() / '.cache' / 'aie4ml' / 'calibration')
+    args = parser.parse_args()
+    if not (os.isatty(0) and os.tcgetpgrp(0) == os.getpgrp()):
+        # a group of its own and its builds' (a terminal's job is one already, which Ctrl-C reaches whole), so
+        # stopping it stops them and not what started it
+        os.setpgrp()
+    for number in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(number, _stop)
+    region = {k: int(v) for k, v in _pairs(args.region)}
+    only = {k: json.loads(v) for k, v in _pairs(args.only)}
+    variants = [v for v in args.variant.split(',') if v]
+    calibrate(variants, args.target, region, only, args.workdir, args.jobs, args.threads, args.gate, args.rounds)
+
+
+def _stop(number, _frame) -> None:
+    signal.signal(number, signal.SIG_DFL)
+    os.killpg(0, number)
+
+
+def _pairs(text: str) -> List[Tuple[str, str]]:
+    return [tuple(item.split('=')) for item in text.split(',') if item]
+
+
+def calibrate(
+    variant_ids: Sequence[str],
+    target: str,
+    region: Dict[str, int],
+    only: Dict[str, Any],
+    workdir: Path,
+    jobs: int,
+    threads: int,
+    gate: float,
+    rounds: int,
+) -> Path:
+    device, _ = resolve_device(target, {})
+    compiler = _compiler(device.generation)
+    work = workdir / device.part / compiler
+    evidence = Evidence(work / 'evidence.json')
+    plans = []
+    for variant_id in variant_ids:
+        variant = _variant(variant_id)
+        descriptor = DESCRIPTORS[variant.op_type]
+        own = {name: least for name, least in region.items() if name in descriptor.features}
+        plans.append(Plan(descriptor.space, variant, device.part, compiler, own, work / 'designs', jobs))
+    _known('--region', region, {name for p in plans for name in DESCRIPTORS[p.variant.op_type].features})
+    _known('--only', only, {name for p in plans for name in p.space.choices})
+    saved = work / 'transport.json'
+    vehicle = next((plan for plan in plans if plan.variant.op_type == transport.VEHICLE), None)
+    if vehicle is None and not saved.exists():
+        raise RuntimeError(
+            f"no {transport.VEHICLE} variant here to fit the target's transport on, nor did an earlier run: "
+            'calibrate one too.'
+        )
+    fit = None if vehicle is not None else json.loads(saved.read_text())  # an earlier run's on this target
+    for plan in plans:
+        plan.survey({name: value for name, value in only.items() if name in plan.space.choices})
+        print(f'{plan.variant.variant_id}: {len(plan.choices)} code groups', flush=True)
+    checked = _preflight(plans, evidence, jobs, threads, device.generation)
+
+    fitted = work / 'fitted'
+    fitted.mkdir(parents=True, exist_ok=True)
+    path = None
+    for done, plan in enumerate(plans, start=1):  # the artifact after every variant: a stopped run keeps them
+        _calibrate_variant(plan, evidence, threads, gate, rounds, checked, fitted)
+        if plan is vehicle:
+            link_latency, setups = _fit_transport(plan, evidence, threads, fitted, checked)
+            fit = {'link_latency': link_latency, 'transport': setups}
+            saved.write_text(json.dumps(fit))
+        if fit is not None:
+            path = _save_artifact(fitted, fit, variant_ids[:done])
+    return path
+
+
+def _save_artifact(fitted: Path, fit: Dict[str, Any], calibrated: Sequence[str]) -> Path:
+    """The generation's artifact (`ARTIFACTS`) from every variant fitted on the target, and `fit`'s transport."""
+    proxy = _artifact(fitted, fit['link_latency'], fit['transport'])
+    for variant_id in sorted(set(calibrated) - set(proxy.params)):
+        print(f'{variant_id}: no cost model, too few kernels a held-out one could check', flush=True)
+    path = ARTIFACTS / f'{proxy.generation.lower()}.json'
+    proxy.save(path)
+    print(
+        f"{path}: {sorted(proxy.params)}, link latency {fit['link_latency']}, transport {fit['transport']}", flush=True
+    )
+    return path
+
+
+def _known(option: str, given: Dict[str, Any], names: set) -> None:
+    unknown = sorted(set(given) - names)
+    if unknown:
+        raise ValueError(f'{option} names {unknown}, which none of the variants calibrated here has.')
+
+
+def _calibrate_variant(
+    plan: 'Plan', evidence: 'Evidence', threads: int, gate: float, rounds: int, checked, fitted: Path
+) -> None:
+    """Sample, build and gate one variant's code groups; write what its fit is made of to `fitted`."""
+    variant_id = plan.variant.variant_id
+    for length in plan.space.lengths:
+        for group in plan.choices:
+            plan.extend(group, length, FIT, VALIDATE, least=True)
+    for round_ in range(rounds):
+        plan.drop(_build(plan, plan.designs(), evidence, threads, False, checked))
+        plan.drop(_build(plan, plan.stall_designs(evidence), evidence, threads, True, checked))
+        records = plan.records(evidence, plan.compiler)
+        sample, missed, proxy = _gate(records, plan, gate)
+        print(
+            f'{variant_id} round {round_ + 1}: {len(records)} kernels, '
+            f'{sum(len(m["classes"]) for m in proxy.models.values())} loop classes fitted; to sample: '
+            f'{sum(map(len, sample.values()))}, over the {gate:.0%} gate: {len(missed)}',
+            flush=True,
+        )
+        if not sample or round_ == rounds - 1:
+            break
+        for (group, length), wanted in sample.items():
+            if None in wanted:  # no fit of any class yet: points far apart
+                plan.extend(group, length, GROW, VALIDATE // 2, least=False)
+            for role, loop in wanted - {None}:
+                plan.extend(group, length, 2, 1, least=False, within=_in_class(proxy, role, loop))
+    excluded = sorted(missed)
+    for key in excluded:  # never estimated by the cost model: the analytic estimate times them
+        print(f'  over the gate after {rounds} rounds, left out: {key}', flush=True)
+    (fitted / f'{variant_id}.json').write_text(
+        json.dumps({'region': plan.region, 'records': records, 'excluded': excluded})
+    )
+
+
+def _preflight(plans: List['Plan'], evidence: 'Evidence', jobs: int, threads: int, generation: str) -> FrozenSet:
+    """Before any long build: the largest kernel of each variant compiled (`Plan.largest_design`), and the run stopped
+    where even it does not read as a loop plan (`listing.loop_plan`) -- a call, a branch on data --
+    which no number of builds would change. Returns the listing forms calibration reads kernels by: those checked
+    against the simulator (`listing.CHECKED`), with the installed compiler's where it is new and those kernels,
+    simulated, count every instruction the simulator profiles (`_measure` refuses a miscount)."""
+    largest = {p.variant.variant_id: p.largest_design() for p in plans}
+    empty = sorted(v for v, design in largest.items() if design is None)
+    if empty:
+        raise RuntimeError(f'{empty}: lowering accepts no single-kernel design of their calibration space.')
+    jobs_ = [(p.model(largest[p.variant.variant_id]), p.part, threads, p.out.parent / 'preflight') for p in plans]
+    with ProcessPoolExecutor(max_workers=jobs) as pool:
+        listings = list(pool.map(_least_listing, jobs_))
+    forms = {(generation, compiler_version(listing)) for listing in listings}
+    if len(forms) != 1:
+        raise RuntimeError(f'the installed compiler writes listings in {len(forms)} forms: {sorted(forms)}.')
+    (form,) = forms
+    checked = CHECKED | {form}
+    unread = {}
+    for plan, listing in zip(plans, listings):
+        try:
+            if loop_plan(listing, generation, checked).conditional:
+                unread[plan.variant.variant_id] = 'its run branches on data'
+        except ScheduleUnavailable as reason:
+            unread[plan.variant.variant_id] = str(reason)
+    if unread:
+        raise RuntimeError(
+            'the listing reader cannot count the kernels of: '
+            + '; '.join(f'{variant} ({reason})' for variant, reason in sorted(unread.items()))
+            + '. Calibrate the others.'
+        )
+    if form in CHECKED:
+        return CHECKED
+    print(f'listings of {form[1]} not checked yet: checking them against the simulator', flush=True)
+    counted = 0
+    for p in plans:
+        designs = [dict(largest[p.variant.variant_id], simulate=True)]
+        failed = _build(p, designs, evidence, threads, True, checked)
+        if failed:
+            raise RuntimeError(f'{p.variant.variant_id}: its least kernel failed to build: {sorted(failed)}.')
+        counted += sum(evidence.measured(k)['cycles'] is not None for d in designs for k in d['kernels'])
+    if not counted:
+        raise RuntimeError(f'no simulated kernel could check the listings of {form[1]}: none read as a loop plan.')
+    print(f'listings of {form[1]}: all {counted} simulated kernels counted as profiled', flush=True)
+    return checked
+
+
+def _least_listing(job) -> Path:
+    """One design compiled: the listing of its first kernel."""
+    (model, directives, _), part, threads, out = job
+    name = f'least_{model.graph.name}_{_digest(directives)}'
+    shutil.rmtree(out / name, ignore_errors=True)
+    _lowered(model, directives, part, name, out, written=True).build('compile', jobs=threads, log_to_stdout=False)
+    listing = next(iter(sorted((out / name / 'Work' / 'aie').glob('*/Release/*.lst'))), None)
+    if listing is None:
+        raise RuntimeError(f'{name}: compiled, but no kernel listing to read.')
+    return listing
+
+
+class Evidence:
+    """Compiled and simulated kernels by measurement key (`KernelSpecialization.key`): what compiling and simulating
+    showed, nothing derived from lowering, and what each kernel was compiled from. Kept across runs; saved after every
+    design. A measurement stands while its kernel is compiled from the same (`measured`)."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.kernels: Dict[str, Dict] = json.loads(path.read_text()) if path.exists() else {}
+
+    def measured(self, kernel: Dict) -> Optional[Dict]:
+        """The measurement of a surveyed kernel where it stands: the source the compiler built it from, with its
+        headers, options and parameter template, unchanged (`compiled_from`); for a build Vitis refused, none of its
+        kernel's sources changed."""
+        found = self.kernels.get(kernel['key'])
+        if found is None:
+            return None
+        fingerprints = _fingerprints(kernel['kernel'], kernel['template'])
+        if 'refusal' in found:
+            return found if found['fingerprints'] == fingerprints else None
+        return found if fingerprints.get(found['source']) == found['fingerprint'] else None
+
+    def has(self, kernels: List[Dict], simulated: bool) -> bool:
+        found = [self.measured(kernel) for kernel in kernels]
+        return all(f is not None and (not simulated or f['cycles'] is not None or 'refusal' in f) for f in found)
+
+    def refused(self, design: Dict) -> bool:
+        return any('refusal' in (self.measured(kernel) or {}) for kernel in design['kernels'])
+
+    def add(self, found: Dict[str, Dict]) -> None:
+        for key, kernel in found.items():
+            known = self.kernels.get(key, {})
+            if known.get('cycles') is not None and kernel['cycles'] is None and _same_build(known, kernel):
+                continue  # never forget a measurement for a compile-only rebuild of the same kernel
+            self.kernels[key] = kernel
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        part = self.path.with_suffix('.partial')
+        part.write_text(json.dumps(self.kernels))
+        os.replace(part, self.path)
+
+
+def _same_build(one: Dict, other: Dict) -> bool:
+    """Whether two measurements are of a kernel compiled from the same."""
+    return all(one.get(name) == other.get(name) for name in ('source', 'fingerprint'))
+
+
+class Plan:
+    """Per code group and chain length, the designs calibration builds: points sampled far apart among the
+    legal lattice points, each kept as what lowering showed of it and rebuilt when compiled."""
+
+    def __init__(self, space, variant, part: str, compiler: str, region: Dict[str, int], out: Path, jobs: int):
+        self.space, self.variant, self.part, self.compiler = space, variant, part, compiler
+        self.region, self.out, self.jobs = region, out, jobs
+        self.lattice = [dict(zip(space.shape, values)) for values in itertools.product(*space.shape.values())]
+        self.spans = {a: (math.log2(min(v)), math.log2(max(v))) for a, v in space.shape.items()}
+        self.choices: Dict[str, Dict[str, Any]] = {}  # group -> the choices that reach it
+        self.picked: Dict[Tuple[str, int], Dict[str, List[Dict]]] = {}  # (group, length) -> use -> designs
+        self.surveyed: Dict[Tuple[str, int], List[Dict]] = {}  # (group, length) -> its legal designs (`survey`)
+
+    def survey(self, only: Dict[str, Any]) -> None:
+        """Lower every choice making `only`'s at every lattice point and chain length, and keep, per code group and
+        length, one legal design per kernel coordinate: a group a shape selects, as row blocks a tiling widens to,
+        is found wherever the lattice reaches it."""
+        choices = [dict(zip(self.space.choices, values)) for values in itertools.product(*self.space.choices.values())]
+        jobs = [
+            self._job(choice, point, length)
+            for choice in choices
+            if all(choice[name] == value for name, value in only.items())
+            for length in self.space.lengths
+            for point in self.lattice
+        ]
+        with ProcessPoolExecutor(max_workers=self.jobs) as pool:
+            designs = list(pool.map(_survey, jobs, chunksize=16))
+        seen = set()
+        for job, design in zip(jobs, designs):
+            if design is None:
+                continue
+            coordinate = (design['length'], tuple(k['coordinate'] for k in design['kernels']))
+            if coordinate in seen:
+                continue
+            seen.add(coordinate)
+            self.choices.setdefault(design['group'], design['choice'])
+            self.surveyed.setdefault((design['group'], design['length']), []).append(design)
+
+    def largest_design(self) -> Optional[Dict]:
+        """The single-kernel design of most work among every legal one, which preflight reads first (`_preflight`)."""
+        single = [d for (_, length), designs in self.surveyed.items() if length == 1 for d in designs]
+        return max(single, key=lambda d: (math.prod(d['features'].values()), d['name'])) if single else None
+
+    def extend(self, group: str, length: int, fit: int, validate: int, least: bool, within=None) -> None:
+        """Pick `fit` more fitting points and `validate` more validation points inside the region for a group and
+        chain length -- of the designs `within` takes, where given -- each farthest from those it has; and, first,
+        the lattice's least legal point."""
+        legal = self.surveyed.get((group, length), [])
+        picked = self.picked.setdefault((group, length), {'fit': [], 'validate': [], 'least': []})
+        if least and legal:
+            picked['least'].append(min(legal, key=lambda d: (sum(d['point'].values()), tuple(d['point'].values()))))
+        inside = [
+            d
+            for d in legal
+            if all(d['features'][n] >= least for n, least in self.region.items()) and (within is None or within(d))
+        ]
+        for kind, count in (('fit', fit), ('validate', validate)):
+            for _ in range(count):
+                taken = [d for designs in picked.values() for d in designs]
+                names = {d['name'] for d in taken}
+                candidates = [d for d in inside if d['name'] not in names]
+                if not candidates:
+                    return
+                picked[kind].append(self._farthest(taken, candidates))
+
+    def model(self, design: Dict):
+        """A design's ONNX model, directives and simulation inputs."""
+        if 'model' in design:
+            return design['model'], design['directives'], design['feeds']
+        return self.space.build(design['name'], {**design['choice'], **design['point']}, design['length'], self.variant)
+
+    def drop(self, names: set) -> None:
+        """Forget designs that failed to build."""
+        for picked in self.picked.values():
+            for use, designs in picked.items():
+                picked[use] = [d for d in designs if d['name'] not in names]
+
+    def designs_of(self, key: Tuple[str, int]) -> List[Dict]:
+        return [d for designs in self.picked.get(key, {}).values() for d in designs]
+
+    def designs(self) -> List[Dict]:
+        return [d for picked in self.picked.values() for designs in picked.values() for d in designs]
+
+    def stall_designs(self, evidence: 'Evidence') -> List[Dict]:
+        """Per group, the single kernels of least and most work it fits on, of those compiled that the listing
+        reader counts."""
+        out = []
+        for (group, length), picked in self.picked.items():
+            counted = [
+                d
+                for d in picked['fit']
+                if all((evidence.measured(k) or {}).get('static') is not None for k in d['kernels'])
+            ]
+            if length == 1 and counted:
+                work = sorted(counted, key=lambda d: math.prod(d['features'].values()))
+                out += [dict(work[0], simulate=True), dict(work[-1], simulate=True)]
+        return out
+
+    def records(self, evidence: Evidence, compiler: str) -> List[Dict]:
+        """Every picked kernel's record: what lowering derives, with what compiling and simulating showed."""
+        records = []
+        for picked in self.picked.values():
+            for kind, designs in picked.items():
+                for design in designs:
+                    space = {name: design[name] for name in ('choice', 'point', 'length')}
+                    for kernel in design['kernels']:
+                        found = evidence.measured(kernel)
+                        if found is not None:
+                            records.append(
+                                {**kernel, **found, 'design': design['name'], 'use': kind, 'compiler': compiler,
+                                 'space': space}
+                            )  # fmt: skip
+        return records
+
+    def _job(self, choice: Dict[str, Any], point: Dict[str, int], length: int) -> Tuple:
+        return (self.variant.variant_id, self.part, self.compiler, choice, point, length, self.out)
+
+    def _farthest(self, taken: List[Dict], candidates: List[Dict]) -> Dict:
+        """The candidate farthest from the taken points in the log-scaled lattice; the least one when none is taken;
+        ties to the least."""
+        order = sorted(candidates, key=lambda d: tuple(d['point'].values()))
+        if not taken:
+            return order[0]
+        at = np.array([self._position(d['point']) for d in order])
+        to = np.array([self._position(d['point']) for d in taken])
+        distance = np.linalg.norm(at[:, None, :] - to[None, :, :], axis=2).min(axis=1)
+        return order[int(np.argmax(distance))]
+
+    def _position(self, point: Dict[str, int]) -> List[float]:
+        return [(math.log2(point[a]) - lo) / ((hi - lo) or 1) for a, (lo, hi) in self.spans.items()]
+
+
+def _survey(job: Tuple) -> Optional[Dict]:
+    """One choice, shape point and chain length of a variant, lowered: what its kernels are, or None if lowering
+    refuses it or it selects another variant."""
+    variant_id, part, compiler, choice, point, length, out = job
+    warnings.filterwarnings('ignore')
+    variant = _variant(variant_id)
+    name = f'{variant.op_type}_{_digest([variant_id, choice, point, length])}'
+    try:  # the model builder refuses a point it has no valid model of; lowering, one it cannot build
+        model, directives, _ = DESCRIPTORS[variant.op_type].space.build(name, {**choice, **point}, length, variant)
+        m = _lowered(model, directives, part, name, out)
+    except UNBUILT:
+        return None
+    kernels = []
+    for inst in m.context.ir.execution:
+        spec = kernel_specialization(inst)
+        if spec.variant_id != variant_id:
+            return None
+        kernels += [
+            {
+                'instance': sanitize_identifier(inst.name),
+                'variant': spec.variant_id,
+                'role': role,
+                'key': spec.key(role, part, compiler),
+                'group': spec.group,
+                'coordinate': spec.coordinate,
+                'features': spec.features,
+                'trips': list(spec.trips),
+                'kernel': spec.kernel,
+                'template': spec.template,
+            }
+            for role in sorted(set(spec.roles))
+        ]
+    features = kernels[0]['features']
+    return {'name': name, 'choice': choice, 'point': point, 'length': length, 'group': kernels[0]['group'],
+            'features': features, 'kernels': kernels}  # fmt: skip
+
+
+@lru_cache(maxsize=None)
+def _variant(variant_id: str):
+    variant = next(
+        (v for op in DESCRIPTORS for v in get_op_impl_registry().candidates(op) if v.variant_id == variant_id), None
+    )
+    if variant is None:
+        raise ValueError(f'{variant_id}: no registered variant of an op type with a cost descriptor.')
+    return variant
+
+
+@lru_cache(maxsize=None)
+def _fingerprints(kernel: str, template: str) -> Dict[str, str]:
+    """`source_fingerprints`, read once a run: calibration changes no kernel source or template."""
+    return source_fingerprints(kernel, template)
+
+
+def _gate(records: List[Dict], plan: 'Plan', gate: float):
+    """A fit on the non-validation kernels, and what it lacks: per group and chain length, the loop classes (role,
+    class) to sample -- a class whose validation kernel its fit misses by more than `gate` or cannot estimate, and a
+    class lowering reaches on the lattice beyond its fit's range -- or None where no class of a role has a fit yet; the
+    classes (`class_key`) a validation kernel finds over the gate. A kernel the listing reader cannot count (a call or
+    a branch on data in run) is no evidence either way, and a class of none but such kernels is sampled no more."""
+    fit = _stalled([r for r in records if r['use'] != 'validate'])
+    proxy = KernelProxy.calibrate(fit, {plan.variant.variant_id: plan.region}, 0, dict.fromkeys(TRANSPORT, 0.0))
+    sample: Dict[Tuple[str, int], set] = defaultdict(set)
+    missed = set()
+    for (group, length), picked in plan.picked.items():
+        counted, uncounted = defaultdict(int), defaultdict(int)
+        for r in records:
+            if r['group'] == group and r['design'] in {d['name'] for ds in picked.values() for d in ds}:
+                where = _where(proxy, r)
+                if where is not None:
+                    (counted if r['static'] is not None else uncounted)[where] += 1
+        for design in picked['validate']:
+            for kernel in design['kernels']:
+                record = next((r for r in records if r['key'] == kernel['key']), None)
+                if record is None or record['static'] is None:
+                    continue
+                where = _where(proxy, record)
+                held = fitted(proxy.models, record)
+                if held is None or not _within(held, record):
+                    sample[group, length].add(where)
+                    continue
+                if abs(float(np.dot(held['coefficients'], _terms(record['features']))) / record['static'] - 1) > gate:
+                    sample[group, length].add(where)
+                    missed.add(class_key(_model_key(record['variant'], record['role'], group), where[1]))
+        for design in plan.surveyed.get((group, length), []):  # classes lowering reaches beyond their fit
+            for kernel in design['kernels']:
+                where = _where(proxy, {**kernel, 'group': group})
+                held = fitted(proxy.models, kernel)
+                if where is None or (held is not None and _within(held, kernel)):
+                    continue
+                if counted[where] or uncounted[where] < 2:  # else no kernel of it compiled so far reads as a count
+                    sample[group, length].add(where)
+    return {key: wanted for key, wanted in sample.items() if wanted}, missed, proxy
+
+
+def _stalled(records: List[Dict]) -> List[Dict]:
+    """The records of the groups a simulated single kernel measured the stalls of (`KernelProxy.stalls`), with the
+    groups left out named: a group none of whose single kernels the listing reader counts has no estimate."""
+    measured = {(r['variant'], r['group']) for r in records if r['role'] == 'single' and r.get('cycles') is not None}
+    unmeasured = {(r['variant'], r['group']) for r in records if r['static'] is not None} - measured
+    for variant, group in sorted(unmeasured):
+        print(f'  no single kernel of it simulated, left out: {variant} {group}', flush=True)
+    return [r for r in records if (r['variant'], r['group']) in measured]
+
+
+def _where(proxy: KernelProxy, record: Mapping) -> Optional[Tuple[str, str]]:
+    """A kernel's (role, loop class) under the proxy's thresholds for its group and role; None where it has none."""
+    model = proxy.models.get(_model_key(record['variant'], record['role'], record['group']))
+    return None if model is None else (record['role'], loop_class(record['trips'], model['thresholds']))
+
+
+def _in_class(proxy: KernelProxy, role: str, loop: str):
+    """Whether a design has a kernel of the role in the loop class."""
+    return lambda design: any(_where(proxy, k) == (role, loop) for k in design['kernels'] if k['role'] == role)
+
+
+TRANSPORT = ('boundary', 'lock', 'dma')
+
+
+def _fit_transport(plan: Plan, evidence: Evidence, threads: int, fitted: Path, checked: FrozenSet):
+    """Fit, each through `estimate`, the boundary setup on simulated single kernels, then the cascade link latency on
+    simulated chains, then the lock and DMA setups on the handoff models."""
+    # the kernels' fit, once: the fit below varies only the proxy's link latency and setups
+    so_far = _artifact(fitted, 0, dict.fromkeys(TRANSPORT, 0.0))
+    models = {}
+
+    def covered(name, model, directives) -> Optional[str]:
+        """None where lowering builds the model and the cost model estimates all of it, else why not."""
+        try:
+            models[name] = _lowered(model, directives, plan.part, name, plan.out)
+        except UNBUILT as error:
+            return f'lowering does not build it: {str(error).splitlines()[0]}'
+        return _uncovered(estimate(models[name], so_far))
+
+    # per chain length's group, its first fitted chain the cost model estimates; the single kernels simulated alone
+    chains = {}
+    for (group, length), picked in plan.picked.items():
+        for d in picked['fit']:
+            if length > 1 and (group, length) not in chains and covered(d['name'], *plan.model(d)[:2]) is None:
+                chains[group, length] = dict(d, simulate=True)
+    chains = list(chains.values())
+    singles = [d for d in plan.stall_designs(evidence) if covered(d['name'], *plan.model(d)[:2]) is None]
+    # the first calibrated choice with two handoff models the cost model estimates
+    handoffs, refused = [], {}
+    choices = {json.dumps(choice, sort_keys=True): choice for choice in plan.choices.values()}
+    for choice in choices.values():
+        usable = []
+        for name, (model, directives, feeds) in transport.models(plan.variant, choice).items():
+            refused[name] = covered(name, model, directives)
+            if refused[name] is None:
+                usable.append({'name': name, 'model': model, 'directives': directives, 'feeds': feeds, 'kernels': []})
+        handoffs = max(handoffs, usable, key=len)
+        if len(handoffs) >= 2:
+            break
+    if len(handoffs) < 2 or not chains or not singles:
+        reasons = '; '.join(f'{name}: {why}' for name, why in refused.items() if why)
+        raise RuntimeError(
+            f'{plan.variant.op_type}: {len(handoffs)} handoff models, {len(chains)} chains and {len(singles)} single '
+            f'kernels the cost model estimates: too few to fit transport. {reasons}'
+        )
+    failed = _build(plan, chains + singles + handoffs, evidence, threads, True, checked, projects=True)
+    if failed:  # each is a design lowering builds of kernels compiled before: a failure is no point to fit around
+        raise RuntimeError(f'transport designs failed to build: {sorted(failed)}')
+    measured = {d['name']: _measured(plan.out / d['name']) for d in chains + singles + handoffs}
+    unmeasured = sorted(name for name, found in measured.items() if found is None)
+    if unmeasured:
+        raise RuntimeError(f'simulated but no latency or interval to read, even rebuilt: {unmeasured}')
+
+    def estimated(name, link_latency, setups):
+        e = estimate(models[name], dataclasses.replace(so_far, link_latency=int(link_latency), transport=dict(setups)))
+        if _uncovered(e) is not None:
+            raise RuntimeError(f'{name}: the calibrated cost model does not cover it: {_uncovered(e)}')
+        return e
+
+    def error(designs, quantities, link_latency, setups) -> float:
+        """The median relative error of each quantity over the designs, summed."""
+        found = [estimated(d['name'], link_latency, setups) for d in designs]
+        return sum(
+            float(np.median([abs(getattr(e, q)[1] / measured[d['name']][q] - 1) for d, e in zip(designs, found)]))
+            for q in quantities
+        )
+
+    # a single kernel times no cascade: what its measured latency adds to the estimate is its boundary crossings'
+    residuals = [measured[d['name']]['latency'] - estimated(d['name'], 0, so_far.transport).latency[1] for d in singles]
+    setups = {**so_far.transport, 'boundary': float(np.median(residuals))}
+    # from no stall to below the words in flight: a later read would hold a cascade under a word a cycle
+    depth = models[chains[0]['name']].context.device.cascade_words_in_flight
+    link_latency = min(range(depth), key=lambda latency: error(chains, ('latency', 'interval'), latency, setups))
+    lock, dma = min(
+        itertools.product(range(0, 201, 10), range(0, 401, 10)),
+        key=lambda s: error(handoffs, ('latency',), link_latency, {**setups, 'lock': s[0], 'dma': s[1]}),
+    )
+    return link_latency, {**setups, 'lock': float(lock), 'dma': float(dma)}
+
+
+def _uncovered(e) -> Optional[str]:
+    """Why an estimate is not the cost model's alone -- kernels the analytic estimate times -- or None."""
+    reasons = [f'{", ".join(names)}: {reason}' for reason, names in e.uncalibrated.items()]
+    return reasons[0] if reasons else None
+
+
+def _artifact(fitted: Path, link_latency: int, setups: Dict[str, float]) -> KernelProxy:
+    """The cost model of every variant calibrated for the part, each on the records its last run fitted."""
+    runs = {path.stem: json.loads(path.read_text()) for path in sorted(fitted.glob('*.json'))}
+    records = _stalled([r for run in runs.values() for r in run['records']])
+    regions = {v: run['region'] for v, run in runs.items()}
+    excluded = {key for run in runs.values() for key in run['excluded']}
+    return KernelProxy.calibrate(records, regions, link_latency, setups, excluded)
+
+
+_REFUSED = {'part': None, 'generation': None, 'plan': None, 'static': None, 'wrapper': None, 'cycles': None}
+
+
+def _build(
+    plan: Plan,
+    designs: List[Dict],
+    evidence: Evidence,
+    threads: int,
+    simulate: bool,
+    checked: FrozenSet,
+    projects: bool = False,
+) -> set:
+    """Build each design whose kernels the evidence lacks -- compile-only, or simulated -- and add what it showed;
+    with `projects`, also each simulated design whose measurement cannot be read, the only test of a transport
+    benchmark, whose kernels no survey lists. Compile-only designs are built `BATCH` to a compile first, and alone
+    where a batch did not give their kernels: one of them failed, or they lowered otherwise together. Returns the
+    designs that failed, ever."""
+    todo = {}
+    out = evidence.path.parent / 'designs'
+    for design in designs:
+        simulated = simulate or design.get('simulate', False)
+        known = evidence.has(design['kernels'], simulated)
+        gone = projects and not evidence.refused(design) and _measured(out / design['name']) is None
+        if known and not gone:
+            continue
+        todo[design['name']] = (design, simulated)
+    compiled = [d for d, simulated in todo.values() if not simulated]
+    batches = [compiled[i : i + BATCH] for i in range(0, len(compiled), BATCH)] if len(compiled) > 1 else []
+    with ProcessPoolExecutor(max_workers=plan.jobs) as pool:
+        futures = {pool.submit(_measure, _batch(plan, batch, threads, checked), out): batch for batch in batches}
+        for done, future in enumerate(as_completed(futures), start=1):
+            try:
+                found = future.result()
+            except (BuildFailed, *UNBUILT):  # each of them is built alone below
+                found = {}
+            evidence.add(found)
+            print(f'  [batch {done}/{len(futures)}] {len(futures[future])} designs: {len(found)} kernels', flush=True)
+    alone = [(d, simulated) for d, simulated in todo.values() if simulated or not evidence.has(d['kernels'], False)]
+    failed = set()
+    with ProcessPoolExecutor(max_workers=plan.jobs) as pool:
+        futures = {
+            pool.submit(_measure, (d['name'], *plan.model(d), s, threads, plan.part, checked), out): d for d, s in alone
+        }
+        for done, future in enumerate(as_completed(futures), start=1):
+            design = futures[future]
+            try:
+                found = future.result()
+            except BuildFailed as error:  # a design Vitis fails to build is evidence too: never built again
+                found = {
+                    k['key']: {
+                        **_REFUSED,
+                        'refusal': str(error)[-500:],
+                        'fingerprints': _fingerprints(k['kernel'], k['template']),
+                    }
+                    for k in design['kernels']
+                }
+                failed.add(design['name'])
+            evidence.add(found)
+            outcome = 'failed' if design['name'] in failed else f'{len(found)} kernels'
+            print(f"  [{done}/{len(futures)}] {design['name']}: {outcome}", flush=True)
+    return failed | {d['name'] for d in designs if d['kernels'] and evidence.refused(d)}
+
+
+def _batch(plan: Plan, designs: List[Dict], threads: int, checked: FrozenSet) -> Tuple:
+    """A compile-only job of the designs side by side in one model: each its own inputs, layers and output, its
+    names prefixed by its place in the batch."""
+    from onnx import compose, helper
+
+    parts = [plan.model(d) for d in designs]
+    graphs = [compose.add_prefix(model, f'd{i}_').graph for i, (model, _, _) in enumerate(parts)]
+    name = f"batch_{_digest(sorted(d['name'] for d in designs))}"
+    graph = helper.make_graph(
+        [node for g in graphs for node in g.node],
+        name,
+        [value for g in graphs for value in g.input],
+        [value for g in graphs for value in g.output],
+        [tensor for g in graphs for tensor in g.initializer],
+    )
+    model = helper.make_model(graph, opset_imports=parts[0][0].opset_import, ir_version=parts[0][0].ir_version)
+    directives = {f'd{i}_{layer}': value for i, (_, layers, _) in enumerate(parts) for layer, value in layers.items()}
+    return name, model, directives, {}, False, threads, plan.part, checked
+
+
+def _measure(job, out: Path) -> Dict[str, Dict]:
+    """Build one design -- compiled, and simulated if asked -- and read each kernel's schedule and cycles."""
+    name, model, directives, feeds, simulate, threads, part, checked = job
+    warnings.filterwarnings('ignore')
+    shutil.rmtree(out / name, ignore_errors=True)
+    m = _lowered(model, directives, part, name, out, written=True)
+    m.build('all' if simulate else 'compile', jobs=threads, log_to_stdout=False)
+    if simulate:
+        with _quiet():
+            m.predict(feeds, simulator='aie', quantize_in=False, dequantize_out=False, aie_profile=True)
+    device = m.context.device
+    compiler = _compiler(device.generation)
+    project = out / name
+    report = json.loads((project / 'Work' / 'reports' / 'compiler_report.json').read_text())
+    instances = {sanitize_identifier(inst.name): inst for inst in m.context.ir.execution}
+    found = {}
+    for kernel in compiled_kernels(report):
+        spec = kernel_specialization(instances[kernel.graph])
+        role = kernel.role
+        if role is None:  # a kernel no cascade specialises: the one tile of its graph
+            if spec.roles != ('single',):
+                raise RuntimeError(f'{name} {kernel.tile}: names no cascade role, but its graph chains {spec.roles}.')
+            role = 'single'
+        listing = project / 'Work' / 'aie' / kernel.tile / 'Release' / f'{kernel.tile}.lst'
+        try:
+            plan = loop_plan(listing, device.generation, checked)
+            static = None if plan.conditional else plan.cycles()
+            # a run the compiler inlined is counted with its wrapper's bundles: none apart
+            wrapper = 0 if plan.inlined else wrapper_bundles(listing, device.generation, checked)
+        except ScheduleUnavailable:
+            plan, static, wrapper = None, None, None
+        cycles = None
+        if simulate and static is not None:
+            profile = run_profile(project, kernel.tile, plan.inlined)
+            if profile['instructions'] != static * profile['calls']:
+                raise RuntimeError(f'{name} {kernel.tile}: profiled instructions do not match its loop plan.')
+            cycles = profile['cycles'] / profile['calls']
+        found[spec.key(role, device.part, compiler)] = {
+            'source': kernel.source,
+            'fingerprint': compiled_from(spec.kernel, kernel.source, spec.template),
+            'part': device.part,
+            'generation': device.generation,
+            'plan': None if plan is None else plan.record(),
+            'static': static,
+            'wrapper': wrapper,
+            'cycles': cycles,
+        }
+    if not simulate:  # its kernels are evidence now; only simulated projects are read again
+        shutil.rmtree(project)
+    return found
+
+
+def _measured(project: Path) -> Optional[Dict[str, float]]:
+    """A simulated project's latency and interval, or None where it holds no simulation that yields both (a run
+    stopped or a log cut short)."""
+    from ..report import report
+
+    if not (project / 'aiesimulator_output').exists():
+        return None
+    latency = report(project)['latency']
+    cycles, interval = latency.get('latency_cc'), (latency.get('global') or {}).get('avg_cc')
+    return None if cycles is None or interval is None else {'latency': float(cycles), 'interval': float(interval)}
+
+
+def _lowered(model, directives, part: str, name: str, out: Path, written: bool = False):
+    """The model lowered, and with `written` its project written too, which a build then compiles as is."""
+    from ..frontends.onnx import from_onnx
+
+    config = {'Part': part, 'AIEConfig': {'Iterations': ITERATIONS}, 'LayerDirectives': directives}
+    aie_model = from_onnx(model, config, output_dir=out / name, project_name=name)
+    with _quiet():
+        return aie_model.write() if written else aie_model.run_pipeline()
+
+
+@contextlib.contextmanager
+def _quiet():
+    """Standard output discarded, its tools' too: the design search's progress, once per model (thousands here),
+    and the simulator's whole log, which its project keeps."""
+    sys.stdout.flush()
+    saved = os.dup(1)
+    with open(os.devnull, 'w') as null:
+        os.dup2(null.fileno(), 1)
+    try:
+        yield
+    finally:
+        sys.stdout.flush()
+        os.dup2(saved, 1)
+        os.close(saved)
+
+
+@lru_cache(maxsize=None)
+def _compiler(generation: str) -> str:
+    compiler = installed_compiler(generation)
+    if compiler is None:
+        raise RuntimeError('calibration compiles kernels: source the Vitis settings first.')
+    return compiler
+
+
+def _digest(value) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()[:12]
+
+
+if __name__ == '__main__':
+    main()

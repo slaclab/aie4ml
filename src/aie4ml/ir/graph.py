@@ -575,6 +575,9 @@ class PhysicalIR:
     # placement's estimate of the placed design (`placement_solver`): latency, interval and copies in cycles and
     # hand-overs, and whether its solves proved them the best of its placements
     estimate: Dict[str, Any] = field(default_factory=dict)
+    # the placed design's latency and interval in cycles as the cost model simulates them along `plan`
+    # (`cost.costs.Costs.timing`): what the design search ranks placed designs by, and lowering reports
+    timing: Dict[str, Any] = field(default_factory=dict)
     # the transport entries the memory passes collect, legalize and materialize into `plan` (passes/transport); None
     # until collected
     entries: Optional[List[Any]] = None
@@ -583,6 +586,7 @@ class PhysicalIR:
         self.placements.clear()
         self.plan.clear()
         self.estimate.clear()
+        self.timing.clear()
         self.entries = None
 
     def to_dict(self) -> Dict[str, Any]:
@@ -590,6 +594,7 @@ class PhysicalIR:
             'placements': _deep_copy(self.placements),
             'plan': _deep_copy(self.plan),
             'estimate': _deep_copy(self.estimate),
+            'timing': _deep_copy(self.timing),
         }
 
 

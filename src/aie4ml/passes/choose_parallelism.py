@@ -402,11 +402,6 @@ class ChooseParallelism(AIEPass):
         shared = search.shared
         tried = sum(f[2].shared.built for f in found)
         doubts = list(dict.fromkeys(shared.doubts))  # each reason once
-        if shared.unplaced_fill is not None:  # the fills the searches halved (`_Search._fill`)
-            doubts.append(
-                f'designs filling more than {shared.placed_fill} tiles were not all tried: one filling '
-                f'{shared.unplaced_fill} found no placement within AIEConfig PlacerTime'
-            )
         print(
             f'[aie4ml] Design found: {design.tiles} AIE tiles, the best of {tried} built'
             f'{"" if not doubts else ", not proven the best: " + doubts[0]}.',
@@ -428,6 +423,7 @@ class ChooseParallelism(AIEPass):
         # The trial ranked the design's placement already: placement only lays it out.
         ctx.ir.physical.placements = built.ir.physical.placements
         ctx.ir.physical.estimate = built.ir.physical.estimate
+        ctx.ir.physical.timing = built.ir.physical.timing
         log.info('choose_parallelism: %s', ctx.ir.optimizer)
         return True
 
@@ -454,11 +450,6 @@ class _Shared:
     unplaced: List[Dict[str, tuple]] = field(default_factory=list)
     unbuilt: Dict[str, int] = field(default_factory=lambda: defaultdict(int))  # the designs not built, by why
     doubts: List[str] = field(default_factory=list)  # why the design found may not be the best there is
-    # Near a full array placement cannot tell a design it places in no time from one with no placement: the fill
-    # (tiles a design's kernels and reserved buffers take) of the fullest design placed and of the emptiest that found
-    # no placement in its time, the fills between which the searches halve (`_Search._fill`).
-    placed_fill: int = 0
-    unplaced_fill: Optional[int] = None
     built: int = 0  # designs built, by the searches of every block height (AIEConfig SearchBuilds)
     refused: int = 0  # designs a check refused once built, which SearchBuilds does not count
 
@@ -1078,7 +1069,7 @@ class _Search:
             'fallbacks': (total(lambda alt: int(bool(_kernel(alt.option)))), len(alternatives)),
         }
         model.Add(criteria['tiles'][0] <= self.max_tiles)
-        model.Add(criteria['tiles'][0] + total(lambda alt: alt.reserved) <= self._fill(alternatives))
+        model.Add(criteria['tiles'][0] + total(lambda alt: alt.reserved) <= self.room)
         for groups in cuts:
             literals = [
                 x[name][index] if tensor is None else y[name][index[0]][tensor][index[1]]
@@ -1115,18 +1106,6 @@ class _Search:
             }
             picks[name] = (i, taken)
         return picks
-
-    def _fill(self, alternatives: Dict[str, List[_Alternative]]) -> int:
-        """The most tiles a design may fill: the room, or once a design found no placement in its time, halfway from
-        the fullest design placed -- or the least any design fills -- to the emptiest that found none, so each design
-        built halves the fills whose placement is unknown."""
-        shared = self.shared
-        if shared.unplaced_fill is None:
-            return self.room
-        known = max(shared.placed_fill, _least(alternatives, lambda alt: alt.tiles + alt.reserved))
-        if known >= shared.unplaced_fill:
-            return min(self.room, shared.unplaced_fill - 1)
-        return min(self.room, known + (shared.unplaced_fill - known) // 2)
 
     def _design(self, alternatives: Dict[str, List[_Alternative]], picks: Dict[str, tuple]) -> _Design:
         """The design the picks make (`_solve`), its latency the latest any kernel or graph output finishes."""
@@ -1178,30 +1157,24 @@ class _Search:
         picks = self._solve(alternatives, cuts)
         return None if picks is None else (self._design(alternatives, picks), picks)
 
-    def fresh(self, found: Optional[Tuple[_Design, Dict[str, tuple]]], fill: int) -> bool:
-        """Whether `found` (`bound`), solved with designs filling at most `fill` tiles (`_fill`), is still the best
-        design left: the designs cut since cut none alike to it, and the fills tried grew none and shrank none below
-        it -- a constraint program's best solution stays its best under constraints it meets."""
-        now = self._fill(self.alternatives)
-        if now > fill:
-            return False
+    def fresh(self, found: Optional[Tuple[_Design, Dict[str, tuple]]]) -> bool:
+        """Whether `found` (`bound`) is still the best design left: the designs cut since cut none alike to it -- a
+        constraint program's best solution stays its best under constraints it meets."""
         if found is None:
             return True
-        design, picks = found
-        return (
-            design.tiles + design.reserved <= now
-            and not any(_ranks_no_better(_keys(self.alternatives, picks, _alike), cut) for cut in self.shared.cut)
-            and _keys(self.alternatives, picks, _placed) not in self.shared.unplaced
+        _, picks = found
+        return not any(_ranks_no_better(_keys(self.alternatives, picks, _alike), cut) for cut in self.shared.cut) and (
+            _keys(self.alternatives, picks, _placed) not in self.shared.unplaced
         )
 
     def build(self, bound: _Design, picks: Dict[str, tuple], best: Optional[tuple]) -> Optional[Tuple[_Design, Any]]:
         """The design `picks` make, whose bound is `bound`, built (`_build`): as placed (`_as_placed`) and the
         context it was built in, or None where it is not. It is cut with every design ranking no better
         (`_ranks_no_better`), as is one whose placement cannot rank it better than `best` (`PlacementOutranked`),
-        which placement then spares ranking; a design placement proves it cannot place with every design placement
-        sees alike (`_Placed`); both in every search (`_Shared`). One placement finds no placement for in its time
-        halves the fills tried (`_fill`), which leaves the design found not proven the best; any other refusal is cut
-        alone, and takes none of the builds AIEConfig SearchBuilds allows."""
+        which placement then spares ranking; a design placement finds no placement for with every design placement
+        sees alike (`_Placed`) -- where placement found none only within its time, the design found is not proven the
+        best; both in every search (`_Shared`). Any other refusal is cut alone, and takes none of the builds AIEConfig
+        SearchBuilds allows."""
         alternatives, shared = self.alternatives, self.shared
         built = self._build(bound, best)
         if isinstance(built, ConfigRefused) and not isinstance(built, (PlacementOutranked, PlacementInfeasibleError)):
@@ -1217,15 +1190,12 @@ class _Search:
             return None
         if isinstance(built, PlacementInfeasibleError):
             shared.unbuilt[str(built)] += 1
-            if built.proven:
-                shared.unplaced.append(_keys(alternatives, picks, _placed))
-            else:  # the fills tried halve (`_fill`)
-                full = bound.tiles + bound.reserved
-                shared.unplaced_fill = full if shared.unplaced_fill is None else min(shared.unplaced_fill, full)
+            shared.unplaced.append(_keys(alternatives, picks, _placed))
+            if not built.proven:
+                shared.doubts.append('a design found no placement within AIEConfig PlacerTime')
             return None
         # every design placed alike in each layer and costing no less places no better than this one
         shared.cut.append(_keys(alternatives, picks, _alike))
-        shared.placed_fill = max(shared.placed_fill, bound.tiles + bound.reserved)
         return self._as_placed(bound, built), built
 
     def refused(self) -> ConfigRefused:
@@ -1243,18 +1213,23 @@ class _Search:
         )
 
     def _as_placed(self, bound: _Design, built) -> _Design:
-        """The design as its placement estimates it (`PhysicalIR.estimate`), which the search bounds: a placement
-        that beats its bound means the two estimate it apart."""
-        estimate = built.ir.physical.estimate
-        placed = replace(bound, **{name: int(estimate[name]) for name in PLACED})
+        """The design as placed: its latency and interval as the cost model simulates them (`PhysicalIR.timing`), its
+        copies as placement counts them. Placement's own estimate, which the search bounds, must not beat the bound:
+        that would mean the two estimate the design apart. A simulation below the bound leaves the search's cuts
+        unproven."""
+        estimate, timing = built.ir.physical.estimate, built.ir.physical.timing
         for name in PLACED:
-            if getattr(placed, name) < getattr(bound, name):
+            if int(estimate[name]) < getattr(bound, name):
                 raise RuntimeError(
-                    f"choose_parallelism: placement estimates {name} {getattr(placed, name)} below the search's bound "
+                    f"choose_parallelism: placement estimates {name} {estimate[name]} below the search's bound "
                     f'{getattr(bound, name)}: the two estimate the design apart.'
                 )
+        placed = replace(bound, copies=int(estimate['copies']), **{name: int(timing[name]) for name in timing})
         if not estimate['proven']:
             self.shared.doubts.append('a placement was not proven the best within AIEConfig PlacerTime')
+        below = [name for name in timing if getattr(placed, name) < getattr(bound, name)]
+        if below:
+            self.shared.doubts.append(f'a design simulated below its bound ({", ".join(below)}): cuts by it unproven')
         return placed
 
     def schedule(self, design: _Design) -> Dict[str, Dict[str, Any]]:
@@ -1312,37 +1287,32 @@ def _best_buildable(searches: List[_Search]) -> Tuple[_Search, _Design, Any]:
     (`_Search._as_placed`) and the context it was built in. Designs are built in the order of their bounds, whichever
     search they are of, until the next ranks no better than the best built, which no design left can then beat.
     The designs cut since a search solved only tighten its constraint program, so its best design left ranks no better
-    than any it found at a fill no smaller than now (`_Search._fill`), the floor it is ranked by: a search solves again
-    only where its floor ranks it nearest and the designs built may have changed its best (`_Search.fresh`)."""
+    than the one its last solve found, the floor it is ranked by: a search solves again only where its floor ranks it
+    nearest and the designs built may have changed its best (`_Search.fresh`)."""
     searches = list(searches)
     shared, builds = searches[0].shared, searches[0].builds
-    left: Dict[_Search, tuple] = {}  # by search: its best design left (`_Search.bound`) and the fill it was solved at
-    solved: Dict[_Search, List[tuple]] = defaultdict(list)  # by search: each solve's fill and its design's rank
+    left: Dict[_Search, Optional[tuple]] = {}  # by search: its best design left (`_Search.bound`), not built yet
+    floors: Dict[_Search, tuple] = {}  # by search: the rank of its last solve's design
     nothing = (math.inf,)  # the rank of no design, past every design's
     best, limit = None, None
     while searches:
-        floors = {}
-        for search in searches:
-            fill = search._fill(search.alternatives)
-            floors[search] = max((rank for at, rank in solved[search] if at >= fill), default=None)
-        search = next((search for search in searches if floors[search] is None), None)  # bounded by no solve yet
+        search = next((search for search in searches if search not in floors), None)  # bounded by no solve yet
         if search is None:
             search = min(searches, key=floors.get)
             if floors[search] == nothing or (best is not None and floors[search] >= search.rank(best[1])):
                 break  # no design left ranks better
-            if search in left and search.fresh(*left[search]):
+            if search in left and search.fresh(left[search]):
                 if shared.built == builds:
                     failure = search._failure(f'search limit: {builds} designs built (AIEConfig SearchBuilds)')
                     if best is None:
                         raise SearchLimit(failure)
                     shared.doubts.append(failure.splitlines()[0])
                     break
-                design, picks = left.pop(search)[0]
+                design, picks = left.pop(search)
                 found = search.build(design, picks, None if best is None else search.rank(best[1]))
                 if found is not None and (best is None or search.rank(found[0]) < search.rank(best[1])):
                     best = (search, *found)
                 continue
-        fill = search._fill(search.alternatives)
         try:
             found = search.bound()
         except SearchLimit as failure:  # a better design of its may exist
@@ -1350,8 +1320,8 @@ def _best_buildable(searches: List[_Search]) -> Tuple[_Search, _Design, Any]:
             limit = limit or failure
             searches.remove(search)
             continue
-        left[search] = (found, fill)
-        solved[search].append((fill, nothing if found is None else search.rank(found[0])))
+        left[search] = found
+        floors[search] = nothing if found is None else search.rank(found[0])
     if best is not None:
         return best
     raise limit if limit is not None else searches[0].refused()

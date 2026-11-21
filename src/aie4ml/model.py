@@ -9,6 +9,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from .errors import BuildFailed
 from .ir import get_backend_context
 from .ir.context import CONTEXT_ATTR, AIEBackendContext
 from .passes import run_aie_passes
@@ -79,7 +80,7 @@ class AIEModel:
         stderr = None if log_to_stdout else subprocess.STDOUT
         result = subprocess.run(cmd, cwd=output_dir, env=env, stdout=stdout, stderr=stderr, text=True)
         if result.returncode != 0:
-            raise RuntimeError(f'Make target "{make_target}" failed for project "{ctx.project_config.project_name}"')
+            raise BuildFailed(f'Make target "{make_target}" failed for project "{ctx.project_config.project_name}"')
         if not log_to_stdout and result.stdout:
             log.info(result.stdout)
         return result.returncode

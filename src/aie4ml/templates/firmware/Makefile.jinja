@@ -50,6 +50,8 @@ KERNEL_SOURCES := $(shell find $(KER_DIR) -type f \( -name '*.cpp' -o -name '*.c
 KERNEL_INC_DIRS := $(shell find $(KER_DIR) -type d)
 MY_SOURCES    := $(APP_NAME).cpp $(KERNEL_SOURCES)
 
+# Kernel compiler options belong in aie.cfg, which a calibrated cost model is fingerprinted by (cost.specialization);
+# these add only include paths and graph options.
 AIE_FLAGS_BASE := $(DSPLIB_OPTS) \
   $(addprefix --include=,$(KERNEL_INC_DIRS)) --include=$(WTS_DIR) --include=$(CFG_DIR) \
   $(AIE_TARGET) $(APP_NAME).cpp

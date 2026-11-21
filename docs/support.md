@@ -37,8 +37,8 @@ The search builds designs in the order of their best case -- every hand-over som
 -- until none left can beat the best placed one, which then is the best there is (`proven`). Whether hand-overs some
 placement shares each can all be shared at once only placement tells, so on a crowded array many designs may rank
 better than they place: at most `SearchBuilds` designs are built (default 4), and the best of them is kept, not proven
-the best. A design placement finds no placement for in its time halves the tiles the designs after it may fill,
-between the fullest design placed and it.
+the best. A design placement finds no placement for within its time is cut as one it cannot place, and the design
+kept is then not proven the best.
 
 A layer's split can be fixed per layer (`LayerDirectives` in the ONNX config, or the hls4ml layer config); the
 compiler keeps what is given and chooses the rest:

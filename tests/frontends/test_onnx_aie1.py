@@ -417,7 +417,7 @@ def test_every_output_port_reads_its_slice_inside_the_dma_boundary(tmp_path, par
 
 
 def test_aie1_onnx_int8_int16_dense_is_rejected_before_shift_resolution(tmp_path):
-    with pytest.raises(RuntimeError, match=r'unsupported int8 x int16.*output shift'):
+    with pytest.raises(NotImplementedError, match=r'unsupported int8 x int16.*output shift'):
         _resolve_dense(_dense_model(TensorProto.INT8, TensorProto.INT16), tmp_path)
 
 

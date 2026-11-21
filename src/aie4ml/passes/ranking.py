@@ -236,9 +236,9 @@ class _Reached(cp_model.CpSolverSolutionCallback):
 
     def on_solution_callback(self):
         self.best = round(self.ObjectiveValue())
-        # a solution its bound proves optimal ends the solve; stopping it then aborts CP-SAT 9.15 (a failed CHECK in
-        # its postsolve)
-        if math.ceil(self.BestObjectiveBound()) < self.best:
+        # A solution its bound proves optimal ends the solve by itself. A complete hint comes back as a solution before
+        # presolve, where stopping aborts CP-SAT 9.15 (a failed CHECK in its postsolve): a later callback stops it.
+        if math.ceil(self.BestObjectiveBound()) < self.best and self.Response().solution_info != 'complete_hint':
             self.bound(self.BestObjectiveBound())
 
     def bound(self, bound: float) -> None:

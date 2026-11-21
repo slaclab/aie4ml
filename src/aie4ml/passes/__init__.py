@@ -16,6 +16,7 @@ from .resolve import Resolve
 from .transport import (
     ClassifyTransportEntries,
     CollectMemoryEntries,
+    ContiguousMemtileTiles,
     LegalizeFanoutEntries,
     LegalizeMemtilePortLimits,
     MaterializeMemoryPlan,
@@ -36,6 +37,7 @@ __all__ = [
     'ForceFloatMode',
     'FoldViewOps',
     'CompactBufferRank',
+    'ContiguousMemtileTiles',
     'LegalizeFanoutEntries',
     'LegalizeMemtilePortLimits',
     'Resolve',

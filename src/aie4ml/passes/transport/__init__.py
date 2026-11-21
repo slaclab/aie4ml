@@ -2,6 +2,7 @@
 
 from .below_placement import PlaceBelowArray
 from .classify import ClassifyTransportEntries
+from .contiguous_memtile_tiles import ContiguousMemtileTiles
 from .fanout import LegalizeFanoutEntries
 from .materialize import CollectMemoryEntries, MaterializeMemoryPlan
 from .memtile import LegalizeMemtilePortLimits
@@ -11,6 +12,7 @@ __all__ = [
     'ClassifyTransportEntries',
     'CollectMemoryEntries',
     'Connection',
+    'ContiguousMemtileTiles',
     'EdgeEntry',
     'Endpoint',
     'LegalizeFanoutEntries',

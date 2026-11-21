@@ -5,6 +5,7 @@ from .passes import (
     ClassifyTransportEntries,
     CollectMemoryEntries,
     CompactBufferRank,
+    ContiguousMemtileTiles,
     FoldApplyAlpha,
     FoldBias,
     FoldScale,
@@ -41,6 +42,7 @@ DEFAULT_PIPELINE = (
     LegalizeMemtilePortLimits,
     MaterializeMemoryPlan,
     CompactBufferRank,
+    ContiguousMemtileTiles,
     PlaceBelowArray,
     VerifyPhysicalPlan,
 )

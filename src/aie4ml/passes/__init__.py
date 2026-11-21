@@ -2,7 +2,6 @@
 
 from .base import AIEPass, run_aie_passes
 from .choose_parallelism import ChooseParallelism
-from .compact_buffer_rank import CompactBufferRank
 from .fold_apply_alpha import FoldApplyAlpha
 from .fold_bias import FoldBias
 from .fold_scale import FoldScale
@@ -16,6 +15,7 @@ from .resolve import Resolve
 from .transport import (
     ClassifyTransportEntries,
     CollectMemoryEntries,
+    CompactBufferRank,
     ContiguousMemtileTiles,
     LegalizeFanoutEntries,
     LegalizeMemtilePortLimits,

@@ -5,9 +5,9 @@ from __future__ import annotations
 
 from math import prod
 
-from ..ir import get_backend_context
-from ..op_impls.utils import TraversalStep
-from .base import AIEPass
+from ...ir import get_backend_context
+from ...op_impls.utils import TraversalStep
+from ..base import AIEPass
 
 
 class CompactBufferRank(AIEPass):

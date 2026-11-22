@@ -82,7 +82,7 @@ def _spec(Z, J, Kt, group=GROUP, defaults=None):
 
 @pytest.fixture(autouse=True)
 def _sources(monkeypatch):
-    monkeypatch.setattr(proxy_module, '_fingerprints', lambda kernel, template: FINGERPRINTS)
+    monkeypatch.setattr(proxy_module, 'source_fingerprints', lambda kernel, template: FINGERPRINTS)
 
 
 def test_the_proxy_counts_an_unseen_kernels_schedule_with_its_groups_stall_and_band(tmp_path):
@@ -217,9 +217,11 @@ def test_a_kernel_is_refused_once_what_its_group_was_compiled_from_changes(monke
     """Its source's fingerprint -- its headers, options and parameter template with it -- changing: no estimate.
     Another source of its folder changing: the same kernels, the same estimate."""
     proxy = _proxy(_calibration())
-    monkeypatch.setattr(proxy_module, '_fingerprints', lambda kernel, template: {**FINGERPRINTS, 'other.cpp': 'f8'})
+    monkeypatch.setattr(
+        proxy_module, 'source_fingerprints', lambda kernel, template: {**FINGERPRINTS, 'other.cpp': 'f8'}
+    )
     assert proxy.cost(_spec(2, 4, 8), 'single').refusal is None
-    monkeypatch.setattr(proxy_module, '_fingerprints', lambda kernel, template: {**FINGERPRINTS, 'k.cpp': 'f2'})
+    monkeypatch.setattr(proxy_module, 'source_fingerprints', lambda kernel, template: {**FINGERPRINTS, 'k.cpp': 'f2'})
     changed = proxy.cost(_spec(2, 4, 8), 'single').refusal
     assert 'k/k.cpp, its headers, options or parameter template changed' in changed
 

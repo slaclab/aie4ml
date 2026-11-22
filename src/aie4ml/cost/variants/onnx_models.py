@@ -11,7 +11,8 @@ NUMPY = {(8, False): 'int8', (8, True): 'uint8', (16, False): 'int16', (32, Fals
 
 
 def digest(value) -> str:
-    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()[:8]
+    """A short name for `value`: calibration's designs and benchmarks are named by what they are."""
+    return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()[:12]
 
 
 def quant(prefix: str, bits: int, frac: int, unsigned: bool = False) -> List[Any]:

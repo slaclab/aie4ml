@@ -20,7 +20,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import dataclasses
-import hashlib
 import itertools
 import json
 import math
@@ -44,6 +43,7 @@ from ..passes.choose_parallelism import SearchLimit
 from ..utils import sanitize_identifier
 from . import transport
 from .costs import ARTIFACTS
+from .design import SETUPS
 from .estimate import estimate
 from .listing import CHECKED, ScheduleUnavailable, compiler_version, loop_plan, wrapper_bundles
 from .probe import compiled_kernels, run_profile
@@ -51,6 +51,7 @@ from .proxy import KernelProxy, class_key, loop_class, static
 from .proxy import _model as _model_key
 from .specialization import compiled_from, installed_compiler, kernel_specialization, source_fingerprints
 from .variants import DESCRIPTORS
+from .variants.onnx_models import digest
 
 # What lowering raises for a model it does not build: refused, not implemented, or past the design search's limit.
 UNBUILT = (ConfigRefused, NotImplementedError, SearchLimit)
@@ -176,7 +177,7 @@ def _calibrate_variant(
     for round_ in range(rounds):
         plan.drop(_build(plan, plan.designs(), evidence, threads, False, checked))
         plan.drop(_build(plan, plan.stall_designs(evidence), evidence, threads, True, checked))
-        records = plan.records(evidence, plan.compiler)
+        records = plan.records(evidence)
         sample, missed, proxy = _gate(records, plan, gate)
         print(
             f'{variant_id} round {round_ + 1}: {len(records)} kernels, '
@@ -249,7 +250,7 @@ def _preflight(plans: List['Plan'], evidence: 'Evidence', jobs: int, threads: in
 def _least_listing(job) -> Path:
     """One design compiled: the listing of its first kernel."""
     (model, directives, _), part, threads, out = job
-    name = f'least_{model.graph.name}_{_digest(directives)}'
+    name = f'least_{model.graph.name}_{digest(directives)}'
     shutil.rmtree(out / name, ignore_errors=True)
     _lowered(model, directives, part, name, out, written=True).build('compile', jobs=threads, log_to_stdout=False)
     listing = next(iter(sorted((out / name / 'Work' / 'aie').glob('*/Release/*.lst'))), None)
@@ -275,7 +276,7 @@ class Evidence:
         found = self.kernels.get(kernel['key'])
         if found is None:
             return None
-        fingerprints = _fingerprints(kernel['kernel'], kernel['template'])
+        fingerprints = source_fingerprints(kernel['kernel'], kernel['template'])
         if 'refusal' in found:
             return found if found['fingerprints'] == fingerprints else None
         return found if fingerprints.get(found['source']) == found['fingerprint'] else None
@@ -403,9 +404,6 @@ class Plan:
             for use, designs in picked.items():
                 picked[use] = [d for d in designs if d['name'] not in names]
 
-    def designs_of(self, key: Tuple[str, int]) -> List[Dict]:
-        return [d for designs in self.picked.get(key, {}).values() for d in designs]
-
     def designs(self) -> List[Dict]:
         return [d for picked in self.picked.values() for designs in picked.values() for d in designs]
 
@@ -424,7 +422,7 @@ class Plan:
                 out += [dict(work[0], simulate=True), dict(work[-1], simulate=True)]
         return out
 
-    def records(self, evidence: Evidence, compiler: str) -> List[Dict]:
+    def records(self, evidence: Evidence) -> List[Dict]:
         """Every picked kernel's record: what lowering derives, with what compiling and simulating showed."""
         records = []
         for picked in self.picked.values():
@@ -435,7 +433,7 @@ class Plan:
                         found = evidence.measured(kernel)
                         if found is not None:
                             records.append(
-                                {**kernel, **found, 'design': design['name'], 'use': kind, 'compiler': compiler,
+                                {**kernel, **found, 'design': design['name'], 'use': kind, 'compiler': self.compiler,
                                  'space': space}
                             )  # fmt: skip
         return records
@@ -464,7 +462,7 @@ def _survey(job: Tuple) -> Optional[Dict]:
     variant_id, part, compiler, choice, point, length, out = job
     warnings.filterwarnings('ignore')
     variant = _variant(variant_id)
-    name = f'{variant.op_type}_{_digest([variant_id, choice, point, length])}'
+    name = f'{variant.op_type}_{digest([variant_id, choice, point, length])}'
     try:  # the model builder refuses a point it has no valid model of; lowering, one it cannot build
         model, directives, _ = DESCRIPTORS[variant.op_type].space.build(name, {**choice, **point}, length, variant)
         m = _lowered(model, directives, part, name, out, tiles=_directed_tiles(directives))
@@ -505,12 +503,6 @@ def _variant(variant_id: str):
     return variant
 
 
-@lru_cache(maxsize=None)
-def _fingerprints(kernel: str, template: str) -> Dict[str, str]:
-    """`source_fingerprints`, read once a run: calibration changes no kernel source or template."""
-    return source_fingerprints(kernel, template)
-
-
 def _gate(records: List[Dict], plan: 'Plan', gate: float):
     """A fit on the non-validation kernels, and what it lacks: per group and chain length, the loop classes (role,
     class) to sample -- a class whose validation kernel the fit misses by more than `gate` or cannot estimate, and a
@@ -518,7 +510,7 @@ def _gate(records: List[Dict], plan: 'Plan', gate: float):
     classes (`class_key`) a validation kernel finds over the gate. A kernel the listing reader cannot count (a call or
     a branch on data in run) is no evidence either way, and a class of none but such kernels is sampled no more."""
     fit = _stalled([r for r in records if r['use'] != 'validate'])
-    proxy = KernelProxy.calibrate(fit, {plan.variant.variant_id: plan.region}, 0, dict.fromkeys(TRANSPORT, 0.0))
+    proxy = KernelProxy.calibrate(fit, {plan.variant.variant_id: plan.region}, 0, dict.fromkeys(SETUPS, 0.0))
     sample: Dict[Tuple[str, int], set] = defaultdict(set)
     missed = set()
     for (group, length), picked in plan.picked.items():
@@ -573,14 +565,11 @@ def _in_class(proxy: KernelProxy, role: str, loop: str):
     return lambda design: any(_where(proxy, k) == (role, loop) for k in design['kernels'] if k['role'] == role)
 
 
-TRANSPORT = ('boundary', 'lock', 'dma')
-
-
 def _fit_transport(plan: Plan, evidence: Evidence, threads: int, fitted: Path, checked: FrozenSet):
     """Fit, each through `estimate`, the boundary setup on simulated single kernels, then the cascade link latency on
     simulated chains, then the lock and DMA setups on the handoff models."""
     # the kernels' fit, once: the fit below varies only the proxy's link latency and setups
-    so_far = _artifact(fitted, 0, dict.fromkeys(TRANSPORT, 0.0))
+    so_far = _artifact(fitted, 0, dict.fromkeys(SETUPS, 0.0))
     models = {}
 
     def covered(name, model, directives) -> Optional[str]:
@@ -720,7 +709,7 @@ def _build(
                     k['key']: {
                         **_REFUSED,
                         'refusal': str(error)[-500:],
-                        'fingerprints': _fingerprints(k['kernel'], k['template']),
+                        'fingerprints': source_fingerprints(k['kernel'], k['template']),
                     }
                     for k in design['kernels']
                 }
@@ -738,7 +727,7 @@ def _batch(plan: Plan, designs: List[Dict], threads: int, checked: FrozenSet) ->
 
     parts = [plan.model(d) for d in designs]
     graphs = [compose.add_prefix(model, f'd{i}_').graph for i, (model, _, _) in enumerate(parts)]
-    name = f"batch_{_digest(sorted(d['name'] for d in designs))}"
+    name = f"batch_{digest(sorted(d['name'] for d in designs))}"
     graph = helper.make_graph(
         [node for g in graphs for node in g.node],
         name,
@@ -857,10 +846,6 @@ def _compiler(generation: str) -> str:
     if compiler is None:
         raise RuntimeError('calibration compiles kernels: source the Vitis settings first.')
     return compiler
-
-
-def _digest(value) -> str:
-    return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()[:12]
 
 
 if __name__ == '__main__':

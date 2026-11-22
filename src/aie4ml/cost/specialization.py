@@ -16,6 +16,7 @@ import json
 import os
 import re
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
@@ -26,6 +27,7 @@ from .variants import DESCRIPTORS, NOT_CODE
 
 # Bump when what a measurement records, or how a key is formed, changes.
 SCHEMA_VERSION = 4
+ROLES = ('single', 'first', 'middle', 'last')  # a kernel's cascade role along its chain
 
 _TEMPLATES = Path(__file__).parent.parent / 'templates'
 _INCLUDE = re.compile(r'^\s*#include\s+"([^"]+)"', re.MULTILINE)  # a local header, as a kernel source names it
@@ -79,9 +81,10 @@ def compiled_from(kernel: str, source: str, template: str) -> str:
     return digest.hexdigest()[:16]
 
 
+@lru_cache(maxsize=None)
 def source_fingerprints(kernel: str, template: str) -> Dict[str, str]:
     """Per source in nnet_utils/`kernel`, the fingerprint of the kernels compiled from it against the configuration
-    struct `template` renders (`compiled_from`)."""
+    struct `template` renders (`compiled_from`); read once a process, which changes no kernel source."""
     return {
         path.name: compiled_from(kernel, path.name, template)
         for path in sorted((_TEMPLATES / 'nnet_utils' / kernel).glob('*.cpp'))
@@ -90,13 +93,12 @@ def source_fingerprints(kernel: str, template: str) -> Dict[str, str]:
 
 @dataclass(frozen=True)
 class KernelSpecialization:
-    """The kernels of one kernel graph as the compiler sees them: `chains` x `length` kernels compiled from a source
+    """The kernels of one kernel graph as the compiler sees them: chains of `length` kernels compiled from a source
     in nnet_utils/`kernel` against the configuration struct its parameter `template` renders."""
 
     variant_id: str
     kernel: str
     template: str
-    chains: int
     length: int
     coordinate: Optional[str]  # canonical JSON; None when the variant declares no schedule parameters
     group: Optional[str]  # canonical JSON
@@ -107,9 +109,8 @@ class KernelSpecialization:
     @property
     def roles(self) -> Tuple[str, ...]:
         """Each kernel's cascade role along one chain."""
-        if self.length == 1:
-            return ('single',)
-        return ('first',) + ('middle',) * (self.length - 2) + ('last',)
+        single, first, middle, last = ROLES
+        return (single,) if self.length == 1 else (first, *(middle,) * (self.length - 2), last)
 
     def key(self, role: str, part: str, compiler: str) -> str:
         """A measurement's key: the kernels of one coordinate and role on one target compile alike, as calibration
@@ -132,7 +133,6 @@ def kernel_specialization(inst) -> KernelSpecialization:
         variant_id=inst.variant.variant_id,
         kernel=header.parent.name,
         template=inst.variant.param_template,
-        chains=int(inst.config.parallelism.cas_num),
         length=int(inst.config.parallelism.cas_length),
         **_schedule(inst),
     )

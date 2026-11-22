@@ -85,11 +85,6 @@ class ScheduleUnavailable(RuntimeError):
     """The listing cannot be accounted for completely, so it gives no cycle count."""
 
 
-# What timing needs of a bundle, '+'-joined: 'pair' -- two of its vector loads read one buffer, so they stall on its
-# bank; 'read' / 'write' -- it moves a cascade word. An untagged bundle only issues.
-TAGS = ('pair', 'read', 'write')
-
-
 @dataclass
 class Loop:
     """One loop the compiler kept (the root is the function body, run once): one iteration's bundles and the loops
@@ -411,8 +406,10 @@ def _inside(frame: Optional[_Frame], call: _Frame) -> bool:
 
 
 def _tags(bundle: List[str], decoder: Decoder) -> str:
-    """A bundle's tags (`TAGS`). Two vector loads off one base register read one buffer; off the stack pointer they
-    are not counted: stack pairs were seen to stall only where another buffer shares the stack's bank."""
+    """What timing needs of a bundle, its tags '+'-joined: 'pair' -- two of its vector loads read one buffer, so
+    they stall on its bank; 'read' / 'write' -- it moves a cascade word; none where it only issues. Two vector loads
+    off one base register read one buffer; off the stack pointer they are not counted: stack pairs were seen to stall
+    only where another buffer shares the stack's bank."""
     bases = [match[1] for instruction in bundle if (match := decoder.vector_load.match(instruction))]
     bases = [base for base in bases if base != 'sp']
     tags = ['pair'] if len(bases) != len(set(bases)) else []

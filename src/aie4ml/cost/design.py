@@ -57,6 +57,17 @@ class Transport:
     lock: float
     dma: float
 
+    def rate(self, boundary: bool) -> float:
+        """The bytes a cycle a copy moves: a boundary port's where it crosses the boundary, else a stream's."""
+        return self.boundary_bytes_per_cycle if boundary else self.bytes_per_cycle
+
+    def setup(self, inward: bool, outward: bool) -> float:
+        """A copy's setup: a path's boundary crossings' where it comes in, none where it goes out, else a DMA's."""
+        return self.boundary if inward else 0.0 if outward else self.dma
+
+
+SETUPS = ('boundary', 'lock', 'dma')  # the handoff setups a target's `Transport` holds, which calibration fits
+
 
 def graph_edges(execution, physical) -> List[Edge]:
     """The buffer handoffs of the physical plan, producer kernels to consumer kernels, sized by the consumer's port
@@ -163,8 +174,7 @@ def timing(chains: Sequence[Chain], handoffs: Sequence[Edge], link: Link, transp
     landed: Dict[Tuple[int, int], float] = {}
 
     def rate(edge: Edge) -> float:
-        boundary = edge.source is None or edge.target is None
-        return transport.boundary_bytes_per_cycle if boundary else transport.bytes_per_cycle
+        return transport.rate(edge.source is None or edge.target is None)
 
     def busy(key: str) -> float:
         """Cycles a copy holds its channel."""
@@ -187,7 +197,7 @@ def timing(chains: Sequence[Chain], handoffs: Sequence[Edge], link: Link, transp
         target at once."""
         if (id(edge), k) not in landed:
             edges = copies[key_of[id(edge)]]
-            setup = transport.boundary if edge.source is None else 0.0 if edge.target is None else transport.dma
+            setup = transport.setup(edge.source is None, edge.target is None)
             produced = max((done(e.source, k) for e in edges if e.source is not None), default=0.0)
             times = [produced + setup] + [free(e, k) for e in edges]
             if k:

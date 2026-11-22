@@ -137,7 +137,9 @@ def test_a_kernel_compiled_to_the_same_schedule_keeps_its_simulated_cycles(tmp_p
     for design in (held, changed):
         now[design['name']] = {}
         for kernel in design['kernels']:
-            source, fingerprint = next(iter(calibrate._fingerprints(kernel['kernel'], kernel['template']).items()))
+            source, fingerprint = next(
+                iter(calibrate.source_fingerprints(kernel['kernel'], kernel['template']).items())
+            )
             evidence.kernels[kernel['key']] = {'source': source, 'fingerprint': 'before', **schedule, 'cycles': 9.0}
             compiled = schedule if design is held else {**schedule, 'static': 4}
             now[design['name']][kernel['key']] = {'source': source, 'fingerprint': fingerprint, **compiled}

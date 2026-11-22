@@ -31,7 +31,6 @@ import json
 import math
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
-from functools import lru_cache
 from pathlib import Path
 from typing import Collection, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -58,7 +57,6 @@ class KernelCost:
     high: Optional[float]
     wrapper: Optional[int]
     cascade: Optional[Tuple[int, int]]
-    evidence: str
     refusal: Optional[str] = None
 
 
@@ -105,7 +103,7 @@ class KernelProxy:
         if refusal is None and role != 'single' and model['words'] is None:
             refusal = f'{role} kernels of {variant}: their cascade words are no product of their features.'
         if refusal is not None:
-            return KernelCost(None, None, None, None, None, '', refusal)
+            return KernelCost(None, None, None, None, None, refusal)
         schedule = model['schedules'][_schedule(model, trips)]
         least, stall, most = self.stalls[_group(variant, group)]
         low, high = self.residuals[variant]
@@ -113,14 +111,12 @@ class KernelProxy:
         if role != 'single':
             words = round(float(np.dot(model['words'], _terms(features))))
             cascade = (words // self.blocks[variant], self.blocks[variant])
-        evidence = f'cost model of {schedule["kernels"]} {role} kernels, {self.generation}, compiler {self.compiler}'
         return KernelCost(
             issue * (1 + stall),
             issue * (1 + low) * (1 + least),
             issue * (1 + high) * (1 + most),
             schedule['wrapper'],
             cascade,
-            evidence,
         )
 
     @classmethod
@@ -235,7 +231,7 @@ _NONE = object()  # no declared default
 def _recompiled(spec, model: Mapping) -> Optional[str]:
     """Why the kernel is not compiled from what its group's calibrated kernels were (`_compiled`), or None."""
     source = model['source']
-    if _fingerprints(spec.kernel, spec.template).get(source) != model['fingerprint']:
+    if source_fingerprints(spec.kernel, spec.template).get(source) != model['fingerprint']:
         return (
             f'{spec.variant_id}: {spec.kernel}/{source}, its headers, options or parameter template changed since its '
             'cost model was calibrated.'
@@ -254,11 +250,6 @@ def _compiled(members: Sequence[Mapping]) -> Dict:
         )
     ((source, fingerprint),) = built
     return {'source': source, 'fingerprint': fingerprint}
-
-
-@lru_cache(maxsize=None)
-def _fingerprints(kernel: str, template: str) -> Dict[str, str]:
-    return source_fingerprints(kernel, template)
 
 
 def cascade_timeline(cycles: float, blocks: int, words: int, reads: bool, writes: bool) -> Timeline:

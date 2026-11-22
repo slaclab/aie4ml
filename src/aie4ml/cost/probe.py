@@ -1,5 +1,5 @@
 """What a compiled, simulated project shows about each kernel, from the compiler's and simulator's own reports:
-its tile, cascade role, source file and buffer placement, and the cycles and instructions each call of `run` took."""
+its tile, cascade role and source file, and the cycles and instructions each call of `run` took."""
 
 from __future__ import annotations
 
@@ -11,9 +11,7 @@ from types import MappingProxyType
 from typing import Collection, Dict, Iterator, List, Mapping, Optional, Tuple
 
 from .listing import WrapperLoop
-
-ROLES = ('single', 'first', 'middle', 'last')
-_STACK = re.compile(r'Core (\d+_\d+)\s+.*?Stack Addr : \[ startAddress = (0x[0-9a-f]+)', re.S)
+from .specialization import ROLES
 
 
 @dataclass(frozen=True)
@@ -21,7 +19,6 @@ class CompiledKernel:
     tile: str  # "col_row"
     graph: str  # the kernel graph's instance name
     role: Optional[str]  # its cascade role, as its function names it; None for a kernel no cascade specialises
-    block: str  # its block instance in the compiler report
     source: str  # the kernel source file the compiler built it from
 
 
@@ -39,24 +36,8 @@ def compiled_kernels(report: dict, roles: Mapping[str, str] = MappingProxyType({
         role = pattern.search(kind['mangledName'])
         tile = f"{core['column']}_{core['row']}"
         yield CompiledKernel(
-            tile, block['qualifiedGraphName'].rsplit('.', 1)[1], role and named[role[1]], block_id, kind['srcFile']
+            tile, block['qualifiedGraphName'].rsplit('.', 1)[1], role and named[role[1]], kind['srcFile']
         )
-
-
-def placement(project: Path, report: dict, kernel: CompiledKernel, bank_bytes: int, tile_bytes: int) -> Dict:
-    """Where the compiler put a kernel's buffers and stack, relative to its tile: per port, each buffer's
-    [columns, rows, bank] away from the kernel; the stack's bank in the kernel's own memory."""
-    column, row = (int(n) for n in kernel.tile.split('_'))
-    ports = {}
-    for port_id, port in report['portInstances'].items():
-        if port.get('blockInstance') != kernel.block:
-            continue
-        buffers = report['mapping']['portInstanceMapping'][port_id].get('bufferInfo', [])
-        ports[port['portName'].rsplit('.', 1)[-1]] = [
-            [b['column'] - column, b['row'] - row, b['offset'] // bank_bytes] for b in buffers
-        ]
-    stacks = dict(_STACK.findall((project / 'Work' / 'reports' / 'report_stack.txt').read_text()))
-    return {'ports': ports, 'stack_bank': int(stacks[kernel.tile], 16) % tile_bytes // bank_bytes}
 
 
 def _instruction_profile(project: Path, tile: str) -> List[str]:

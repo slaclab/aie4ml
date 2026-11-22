@@ -91,16 +91,13 @@ class Costs:
             into = bytes_of(leg.consumer, True) if inward else bytes_of(leg.producer)
             out_of = bytes_of(leg.producer, True) if outward else bytes_of(leg.consumer)
             copies = [
-                (into, inward, transport.boundary if inward else transport.dma),
-                (out_of, outward, 0.0 if outward else transport.dma),
+                (into, inward, transport.setup(inward, False)),
+                (out_of, outward, transport.setup(False, outward)),
             ]
         else:
             nbytes = bytes_of(leg.producer, True) if outward else bytes_of(leg.consumer, inward)
-            copies = [(nbytes, inward or outward, transport.boundary if inward else 0.0 if outward else transport.dma)]
-        held = [
-            nbytes / (transport.boundary_bytes_per_cycle if boundary else transport.bytes_per_cycle)
-            for nbytes, boundary, _ in copies
-        ]
+            copies = [(nbytes, inward or outward, transport.setup(inward, outward))]
+        held = [nbytes / transport.rate(boundary) for nbytes, boundary, _ in copies]
         return round(sum(setup for *_, setup in copies) + sum(held)), round(max(held))
 
     def timing(self, ir, level: str = 'cycles') -> Tuple[float, float]:

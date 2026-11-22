@@ -7,11 +7,12 @@ import itertools
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Collection, Dict, Iterator, List, Optional, Tuple
+from types import MappingProxyType
+from typing import Collection, Dict, Iterator, List, Mapping, Optional, Tuple
 
 from .listing import WrapperLoop
 
-_ROLE = re.compile(r'_(single|first|middle|last)I\d')
+ROLES = ('single', 'first', 'middle', 'last')
 _STACK = re.compile(r'Core (\d+_\d+)\s+.*?Stack Addr : \[ startAddress = (0x[0-9a-f]+)', re.S)
 
 
@@ -24,18 +25,21 @@ class CompiledKernel:
     source: str  # the kernel source file the compiler built it from
 
 
-def compiled_kernels(report: dict) -> Iterator[CompiledKernel]:
-    """Every kernel of a project's `Work/reports/compiler_report.json`, as the compiler placed and specialised it."""
+def compiled_kernels(report: dict, roles: Mapping[str, str] = MappingProxyType({})) -> Iterator[CompiledKernel]:
+    """Every kernel of a project's `Work/reports/compiler_report.json`, as the compiler placed and specialised it: its
+    cascade role the word its function's name ends in, a role (`ROLES`) or one `roles` names."""
+    named = {**{role: role for role in ROLES}, **roles}
+    pattern = re.compile(rf'_({"|".join(map(re.escape, named))})I\d')
     mapping = report['mapping']['blockInstanceMapping']
     for block_id, block in report['blockInstances'].items():
         core = mapping.get(block_id, {}).get('coreInfo')
         if core is None:
             continue
         kind = report['blockTypes'][block['blockType']]
-        role = _ROLE.search(kind['mangledName'])
+        role = pattern.search(kind['mangledName'])
         tile = f"{core['column']}_{core['row']}"
         yield CompiledKernel(
-            tile, block['qualifiedGraphName'].rsplit('.', 1)[1], role and role[1], block_id, kind['srcFile']
+            tile, block['qualifiedGraphName'].rsplit('.', 1)[1], role and named[role[1]], block_id, kind['srcFile']
         )
 
 

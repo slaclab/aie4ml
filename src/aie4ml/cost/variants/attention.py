@@ -1,0 +1,132 @@
+"""Attention: its workload features, the kernel parameters its code does not read, and how calibration exercises it --
+one head, Q, K and V projected from x on the head's tiles (the head variants), its chains splitting the queries."""
+
+from __future__ import annotations
+
+from typing import Any, Dict, Mapping, Tuple
+
+import numpy as np
+
+from ...errors import ConfigRefused
+from . import CalibrationSpace, CostDescriptor, Model
+from .onnx_models import dequantize, graph_input, model, quant, requantize, zeros
+
+QKV_FRAC, OUT_FRAC = 4, 5
+BIAS_FRAC = {8: 2, 16: 6}  # the bias's fixed point, by its width
+
+
+def _attention_trips(params: Mapping[str, Any]) -> Tuple[int, ...]:
+    """Its loops over query blocks and over key blocks (the head variants' projections of every key), and the extents
+    their bodies unroll: the head's 8-column tiles and, projecting, x's 16-column panels."""
+    trips = (params['query_blocks'], params['key_blocks'], params['columns'] // 8)
+    return (*trips, params['model_dim'] // 16) if 'model_dim' in params else trips
+
+
+def _attention_model(name: str, point: Dict[str, Any], length: int, variant) -> Model:
+    """One head of `point`'s tokens, head dimension and model dimension (x's columns), in chains of `length` tiles of
+    `point`'s queries each: x -> Q, K, V -> Q.K^T, plus a bias of `point`'s bits -> Softmax -> .V. Its logits are int8
+    (8) or, as PyTorch exports a head, the exact products (32: (T, 1, D) tensors, Q scaled down by about the root of
+    the head dimension -- a power of two, which a bias aligns to; the scale sets no code)."""
+    from onnx import helper, numpy_helper
+
+    tokens, queries, head_dim, features = point['tokens'], point['queries'], point['head_dim'], point['model_dim']
+    bias, exported = point['bias'], point['logits'] == 32
+    if tokens % queries:
+        raise ConfigRefused(f'{name}: {tokens} tokens in chains of {queries} queries.')
+    if bool(bias) != ('bias' in variant.supported_fusions):  # refused before lowering, which would build another op
+        raise ConfigRefused(f'{name}: {variant.variant_id} takes no head with a {bias}-bit bias.')
+    rng = np.random.default_rng(0)
+    inits = [*quant('x', 8, 4), *quant('p', 8, 8, unsigned=True), *quant('y', 8, OUT_FRAC)]
+    nodes = [dequantize('x', 'x')]
+    x = 'x'
+    if exported:
+        nodes.append(helper.make_node('Transpose', ['x'], ['x_seq'], perm=[1, 0, 2], name='to_seq'))
+        x = 'x_seq'
+    for role in 'qkv':
+        weights = rng.integers(-3, 4, size=(features, head_dim), dtype=np.int8)
+        inits += [numpy_helper.from_array(weights, f'w{role}_q'), *quant(f'w{role}', 8, 4), *quant(role, 8, QKV_FRAC)]
+        nodes += [dequantize(f'w{role}', f'w{role}'), helper.make_node('MatMul', [x, f'w{role}'], [f'{role}_mm'])]
+        nodes += requantize(f'{role}_mm', role, role)
+    if exported:
+        root = np.float32(2.0 ** round(np.log2(head_dim) / 2))
+        inits += [*quant('qs', 8, 6), numpy_helper.from_array(root, 'root')]
+        nodes.append(helper.make_node('Div', ['q', 'root'], ['q_div']))
+        nodes += requantize('q_div', 'qs', 'q_s')
+        nodes += [
+            helper.make_node('Transpose', ['q_s'], ['q_b'], perm=[1, 0, 2]),
+            helper.make_node('Transpose', ['k'], ['k_t'], perm=[1, 2, 0]),
+            helper.make_node('Transpose', ['v'], ['v_b'], perm=[1, 0, 2]),
+            helper.make_node('MatMul', ['q_b', 'k_t'], ['scores'], name='scores'),
+        ]
+        values = 'v_b'
+    else:
+        nodes += [
+            helper.make_node('Transpose', ['k'], ['k_t'], perm=[1, 0]),
+            helper.make_node('MatMul', ['q', 'k_t'], ['scores'], name='scores'),
+        ]
+        values = 'v'
+    logits = 'scores'
+    batch = (1,) if exported else ()
+    inputs = {'x_q': (8, False, (*batch, tokens, features))}
+    if bias:
+        inputs['u_q'] = (bias, False, (*batch, tokens, tokens))
+        inits += quant('u', bias, BIAS_FRAC[bias])
+        nodes += [dequantize('u', 'u'), helper.make_node('Add', ['scores', 'u'], ['biased'], name='biased')]
+        logits = 'biased'
+    if not exported:
+        inits += quant('s', 8, 3)
+        nodes += requantize(logits, 's', 's')
+        logits = 's'
+    nodes.append(helper.make_node('Softmax', [logits], ['p_sm'], name='attn', axis=-1))
+    nodes += requantize('p_sm', 'p', 'p')
+    nodes.append(helper.make_node('MatMul', ['p', values], ['ctx'], name='ctx'))
+    nodes += requantize('ctx', 'y', 'y')
+    graph_inputs = [graph_input(n, b, s, u) for n, (b, u, s) in inputs.items()]
+    graph = model(name, nodes, graph_inputs, (*batch, tokens, head_dim), inits)
+    directives = {'parallelism': {'cas_num': tokens // queries, 'cas_length': length, 'contract': 'outer'}}
+    return graph, {'attn': directives}, zeros(inputs)
+
+
+ATTENTION = CostDescriptor(
+    # the head variants' own: x's stored columns, O's, and the key blocks a chain's first tile looks up (all of them
+    # alone, half in a pair)
+    features=('query_blocks', 'key_blocks', 'columns', 'model_dim', 'out_columns', 'looked_blocks'),
+    not_code=(
+        # constants the kernel computes with, never branches on: its tables, shifts, weights and biases; a fraction
+        # only sets them
+        'exp_table',
+        'recip_table',
+        'score_shift',
+        'out_shift',
+        'bias_shift',
+        'projection_shifts',
+        'wq',
+        'wk',
+        'wv',
+        'bq',
+        'bk',
+        'bv',
+        'precision.*.frac',
+        # read by the graph only -- ports, placement, the stack it sizes -- never by a kernel's run code
+        'parallelism',
+        'alternating_horizontal',
+        'stack_bytes',
+        'io_views',
+        'io_route',
+    ),
+    space=CalibrationSpace(
+        choices={'bias': (0, 8, 16), 'logits': (32, 8)},
+        # a chain's queries and every token in 8s, to the 128 tokens the kernels take; the head and model dimensions
+        # up to where a tile's banks refuse them
+        shape={
+            'queries': (8, 16, 24, 32, 48, 64),
+            'tokens': (16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128),
+            'head_dim': (8, 16, 24, 32, 48, 64),
+            'model_dim': (16, 32, 48, 64, 80, 96),
+        },
+        lengths=(1, 2),
+        build=_attention_model,
+    ),
+    trips=_attention_trips,
+    roles={'scores': 'first', 'values': 'last'},  # a pair's tiles: the probabilities', then the values'
+)

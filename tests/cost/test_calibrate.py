@@ -13,14 +13,22 @@ from aie4ml.op_impls.registry import get_op_impl_registry
 def test_calibration_picks_legal_points_inside_the_region_and_holds_validation_points_out(tmp_path):
     space = dataclasses.replace(
         DESCRIPTORS['dense'].space,
-        choices={'act_bits': (8,), 'weight_bits': (8, 16), 'out_bits': (8,), 'bias': (True,), 'relu': (True,)},
+        choices={
+            'act_bits': (8,),
+            'weight_bits': (8, 16),
+            'out_bits': (8,),
+            'bias': (True,),
+            'relu': (True,),
+            'pool': (0,),
+        },
         shape={'rows': (4, 8), 'k': (16, 48, 96, 192), 'n': (16, 32, 64)},
         lengths=(1,),
     )
     variant = next(v for v in get_op_impl_registry().candidates('dense') if v.variant_id == 'dense.b.r.v1')
     region = {'tile_inner_lhs': 48, 'tile_inner_rhs': 32}
-    plan = Plan(space, variant, 'xcvc1902-vsva2197-2mp-e-s', 'C', region, tmp_path, jobs=2)
+    plan = Plan(space, variant, 'xcvc1902-vsva2197-2mp-e-s', 'C', {**region, 'pool.rows': 16}, tmp_path, jobs=2)
     plan.survey({})
+    assert plan.region == region  # a pooled Dense's feature: no kernel of this variant holds it
     (group,) = plan.choices  # int8 x int16 weights: refused by lowering
     plan.extend(group, 1, fit=6, validate=2, least=True)
     picked = plan.picked[(group, 1)]
@@ -36,7 +44,14 @@ def test_calibration_finds_every_group_a_shape_selects(tmp_path):
     them (64 on AIE-MLv2), two where they do not (16)."""
     space = dataclasses.replace(
         DESCRIPTORS['dense'].space,
-        choices={'act_bits': (8,), 'weight_bits': (8,), 'out_bits': (8,), 'bias': (True,), 'relu': (False,)},
+        choices={
+            'act_bits': (8,),
+            'weight_bits': (8,),
+            'out_bits': (8,),
+            'bias': (True,),
+            'relu': (False,),
+            'pool': (0,),
+        },
         shape={'rows': (16, 64), 'k': (64,), 'n': (16,)},
         lengths=(1,),
     )
@@ -55,7 +70,14 @@ def test_a_design_vitis_fails_to_build_is_refused_once_and_calibration_goes_on(t
 
     space = dataclasses.replace(
         DESCRIPTORS['dense'].space,
-        choices={'act_bits': (8,), 'weight_bits': (8,), 'out_bits': (8,), 'bias': (True,), 'relu': (True,)},
+        choices={
+            'act_bits': (8,),
+            'weight_bits': (8,),
+            'out_bits': (8,),
+            'bias': (True,),
+            'relu': (True,),
+            'pool': (0,),
+        },
         shape={'rows': (4,), 'k': (48, 96), 'n': (32,)},
         lengths=(1,),
     )
@@ -92,7 +114,14 @@ def test_a_kernel_compiled_to_the_same_schedule_keeps_its_simulated_cycles(tmp_p
 
     space = dataclasses.replace(
         DESCRIPTORS['dense'].space,
-        choices={'act_bits': (8,), 'weight_bits': (8,), 'out_bits': (8,), 'bias': (True,), 'relu': (True,)},
+        choices={
+            'act_bits': (8,),
+            'weight_bits': (8,),
+            'out_bits': (8,),
+            'bias': (True,),
+            'relu': (True,),
+            'pool': (0,),
+        },
         shape={'rows': (4,), 'k': (48, 96), 'n': (32,)},
         lengths=(1,),
     )
@@ -149,3 +178,17 @@ def test_the_gate_samples_the_loop_classes_a_fit_misses_and_ignores_kernels_it_c
     loop = loop_class(off['trips'], proxy.models[f'dense.b.r.v1 single {GROUP}']['thresholds'])
     assert sample == {(GROUP, 3): {('single', loop)}}
     assert missed == {f'dense.b.r.v1 single {GROUP} {loop}'}
+
+
+def test_a_survey_model_is_held_to_its_directed_tiles():
+    """Lowering may use only the tiles a survey model's parallelism directives give it; a model of an undirected
+    layer has no such bound."""
+    from aie4ml.cost.calibrate import _directed_tiles
+
+    directed = {
+        'L1': {'parallelism': {'cas_num': 2, 'cas_length': 3}},
+        'L2': {'parallelism': {'cas_num': 1, 'cas_length': 1}},
+    }
+    assert _directed_tiles(directed) == 7
+    assert _directed_tiles({'L1': {'ports': {}}}) is None
+    assert _directed_tiles({}) is None

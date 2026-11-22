@@ -1,7 +1,8 @@
 """How calibration treats each op type, kept out of the variants: optional, one entry per op type.
 
-A kernel's complete `kernel_params` are its truth. `features` names the workload fields its cost grows with; every
-other field sets its code group, but those `not_code` names with evidence that the kernel's code does not read them.
+A kernel's complete `kernel_params` are its truth. `features` names the workload fields its cost grows with, of
+which a variant's parameters hold those its kernel has (tests check every name is some variant's); every other field
+sets its code group, but those `not_code` names with evidence that the kernel's code does not read them.
 A field wrongly named there shows only if calibration samples two of its values at one coordinate. `space` is how
 calibration (aie4ml.cost.calibrate) exercises the op type: discrete choices, candidate shapes, a model builder
 selecting a given variant; lowering decides what is legal. The target's transport benchmarks are aie4ml.cost.transport.
@@ -9,7 +10,7 @@ selecting a given variant; lowering decides what is legal. The target's transpor
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Mapping, Tuple
 
 Model = Tuple[Any, Dict[str, Any], Dict[str, Any]]  # an ONNX model, its layer directives and its simulation inputs
@@ -31,6 +32,8 @@ class CostDescriptor:
     # the trip counts of the kernel's loops, from its flattened parameters: the compiler drops a loop of one trip and
     # schedules a loop of few trips apart, so they decide its loop structure (aie4ml.cost.proxy)
     trips: Callable[[Mapping[str, Any]], Tuple[int, ...]]
+    # the cascade roles its kernel functions name their own way, by the word naming each (`probe.compiled_kernels`)
+    roles: Mapping[str, str] = field(default_factory=dict)
 
 
 # Of every op type: every kernel saturates (its template fixes the mode) and sets its rounding mode in a control
@@ -48,8 +51,15 @@ def sizes(least: int, most: int) -> Tuple[int, ...]:
 
 
 from .add import ADD  # noqa: E402
+from .attention import ATTENTION  # noqa: E402
 from .dense import DENSE  # noqa: E402
 from .matmul import MATMUL  # noqa: E402
 from .softmax import SOFTMAX  # noqa: E402
 
-DESCRIPTORS: Dict[str, CostDescriptor] = {'dense': DENSE, 'matmul': MATMUL, 'softmax': SOFTMAX, 'add': ADD}
+DESCRIPTORS: Dict[str, CostDescriptor] = {
+    'dense': DENSE,
+    'matmul': MATMUL,
+    'softmax': SOFTMAX,
+    'add': ADD,
+    'attention': ATTENTION,
+}

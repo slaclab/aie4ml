@@ -48,7 +48,17 @@ def _dense(tmp_path, name, n, follow=False):
     from aie4ml.cost.variants.dense import dense_layers
 
     variant = next(v for v in get_op_impl_registry().candidates('dense') if v.variant_id == 'dense.b.r.v1')
-    point = {'act_bits': 8, 'weight_bits': 8, 'out_bits': 8, 'bias': True, 'relu': True, 'rows': 8, 'k': 64, 'n': n}
+    point = {
+        'act_bits': 8,
+        'weight_bits': 8,
+        'out_bits': 8,
+        'bias': True,
+        'relu': True,
+        'pool': 0,
+        'rows': 8,
+        'k': 64,
+        'n': n,
+    }
     if follow:
         one = {'parallelism': {'cas_num': 1, 'cas_length': 1, 'contract': variant.contract}}
         model, directives, _ = dense_layers(name, 8, (64, n, 16), [one, one], point)

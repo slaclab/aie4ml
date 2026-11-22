@@ -103,6 +103,23 @@ def test_a_schedule_extends_beyond_the_trips_it_was_calibrated_at():
         assert proxy.cost(_spec(Z, J, Kt), 'single').cycles == pytest.approx(_cycles(Z, J, Kt) * 1.1)
 
 
+def _unrolled(Z, J, Kt, design='d', stall=None):
+    """Rows (Z) around a body the code unrolls over J columns of Kt steps: 10 + Z (5 + 2 J Kt)."""
+    static = 10 + Z * (5 + 2 * J * Kt)
+    plan = {'hardware': False, 'trips': 1, 'items': [10, *_loop(Z, [5 + 2 * J * Kt])]}
+    cycles = None if stall is None else static * (1 + stall)
+    return {**_record(Z, J, Kt, design=design), 'plan': plan, 'static': static, 'cycles': cycles}
+
+
+def test_a_body_unrolled_over_two_extents_grows_with_their_product():
+    """No affine term fits a body unrolled over J columns of Kt steps: the template takes their product, and holds
+    past its kernels along both."""
+    records = [_unrolled(Z, J, Kt) for Z in (1, 2) for J in range(1, 7) for Kt in range(4, 13, 2)]
+    proxy = _proxy([*records, _unrolled(2, 4, 8, 'simulated', 0.1)])
+    for Z, J, Kt in ((2, 5, 9), (2, 9, 20), (2, 12, 30)):
+        assert proxy.cost(_spec(Z, J, Kt), 'single').cycles == pytest.approx((10 + Z * (5 + 2 * J * Kt)) * 1.1)
+
+
 def test_the_cascade_words_a_chain_kernel_moves_are_learned_from_its_compiled_kernels():
     proxy = _proxy(_calibration(roles=('single', 'first')))
     cost = proxy.cost(_spec(2, 5, 9), 'first')

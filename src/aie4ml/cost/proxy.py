@@ -13,9 +13,10 @@ a loop class (`loop_class`) is each trip below its loop's threshold as itself an
 whether it is a power of two; each group and role learns its thresholds so that every class holds one loop structure
 (`_thresholds`). A kernel takes its class's schedule, or, of a class no kernel was calibrated in, the schedule of the
 nearest calibrated kernel. A schedule is a template of the plan: every loop's trips and every body's bundles the
-simplest exact affine function of the trips (`_template`), so a schedule's kernels share its cycles at any trips; a
-schedule of fewer kernels than that takes the group's fallback fit over the trips (`_fallback_terms`). An inlined
-schedule counts the wrapper's bundles with run's (`listing.loop_plan`) and adds no wrapper cycles apart.
+simplest exact function of the trips, affine where one fits and else with products of two (a body unrolled over a
+loop's extent) (`_template`), so a schedule's kernels share its cycles at any trips; a schedule of fewer kernels
+than that takes the group's fallback fit over the trips (`_fallback_terms`). An inlined schedule counts the
+wrapper's bundles with run's (`listing.loop_plan`) and adds no wrapper cycles apart.
 
 A kernel's cost reads only its own features, trips and role; its chains' length and number are the graph's. For
 chains, `cascade_timeline` spreads the cycles over blocks of partial results, words read before each block and written
@@ -41,7 +42,7 @@ from .chain import Timeline, timeline
 from .listing import Loop, LoopPlan
 from .specialization import source_fingerprints
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 FOLDS = 5
 QUANTILES = (0.05, 0.95)
 MIN_KERNELS = 4  # a schedule's kernels its template needs; a rarer schedule's kernels take the group's fallback
@@ -383,9 +384,11 @@ def _schedule_of(record: Mapping) -> str:
 
 
 def _basis(trips: Sequence[int]) -> List[float]:
-    """What a plan's trips and bundles are affine in: 1, each loop's trips, and their halves, a loop the compiler
-    unrolled by two running half the trips."""
-    return [1.0, *(float(t) for t in trips), *(float(t // 2) for t in trips)]
+    """What a plan's trips and bundles are functions of: affine terms -- 1, each loop's trips, and their halves, a
+    loop the compiler unrolled by two running half the trips -- then each two loops' product, a body the code unrolls
+    over one loop's extent inside another's."""
+    t = [float(v) for v in trips]
+    return [1.0, *t, *(float(v // 2) for v in trips), *(a * b for a, b in itertools.combinations(t, 2))]
 
 
 def _positions(plan: Mapping) -> List[int]:
@@ -421,24 +424,29 @@ def _rebuild(skeleton: Mapping, values: Sequence[int]) -> int:
 
 
 def _template(members: Sequence[Mapping]) -> Optional[List[List[float]]]:
-    """Each plan position of a schedule's kernels as the fewest basis terms (`_basis`) that fit it exactly: a
-    constant, else affine in one term, else in two; else the least-squares fit of all. None for fewer than
-    `MIN_KERNELS` kernels."""
+    """Each plan position of a schedule's kernels as the fewest basis terms (`_basis`) that fit it exactly, of more
+    kernels than terms: a constant, else affine in one term, else in two; else in up to three, products among them;
+    else the least-squares fit of the affine terms. None for fewer than `MIN_KERNELS` kernels."""
     if len(members) < MIN_KERNELS:
         return None
     a = np.array([_basis(r['trips']) for r in members])
     y = np.array([_positions(r['plan']) for r in members], float)
-    width = a.shape[1]
-    candidates = [()] + [(c,) for c in range(1, width)] + list(itertools.combinations(range(1, width), 2))
+    width, affine = a.shape[1], 1 + 2 * len(members[0]['trips'])
+    candidates = [()] + [c for k in (1, 2) for c in itertools.combinations(range(1, affine), k)]
+    terms = range(1, width)
+    candidates += [c for k in (1, 2, 3) for c in itertools.combinations(terms, k) if k == 3 or c[-1] >= affine]
     rows = []
     for column in y.T:
         for extra in candidates:
             cols = [0, *extra]
+            if len(cols) >= len(members):
+                continue
             fit = np.linalg.lstsq(a[:, cols], column, rcond=None)[0]
             if np.abs(a[:, cols] @ fit - column).max() < 0.5:
                 break
         else:
-            cols, fit = list(range(width)), np.linalg.lstsq(a, column, rcond=None)[0]
+            cols = list(range(affine))
+            fit = np.linalg.lstsq(a[:, cols], column, rcond=None)[0]
         row = np.zeros(width)
         row[cols] = fit
         rows.append([round(float(v), 6) for v in row])

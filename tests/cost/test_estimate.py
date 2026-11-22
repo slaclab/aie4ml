@@ -18,7 +18,7 @@ from aie4ml.cost.variants.matmul import tiling_trips  # noqa: E402
 from aie4ml.op_impls.registry import get_op_impl_registry  # noqa: E402
 
 PART = 'xcvc1902-vsva2197-2MP-e-S'
-CHOICE = {'act_bits': 8, 'weight_bits': 8, 'out_bits': 8, 'bias': True, 'relu': True}
+CHOICE = {'act_bits': 8, 'weight_bits': 8, 'out_bits': 8, 'bias': True, 'relu': True, 'pool': 0}
 
 
 def _issue(features):
@@ -96,7 +96,7 @@ def test_estimate_composes_the_calibrated_kernel_cost_and_the_exact_tile_use(tmp
     assert e.interval[1] == pytest.approx(kernel)
     assert e.interval[0] <= e.interval[1] <= e.interval[2] and e.latency[1] > e.interval[1]
     assert costs(m.context.device, proxy).cycles(inst) == round(kernel)  # what the design search ranks by
-    beyond = _dense(tmp_path, 384, 32)  # K per tile 384, past the calibrated kernels: their schedule's count
+    beyond = _dense(tmp_path, 256, 32)  # K per tile 256, past the calibrated kernels: their schedule's count
     (far,) = beyond.context.ir.execution
     assert costs(beyond.context.device, proxy).cycles(far) == round(
         _issue(kernel_specialization(far).features) * 1.02 + 70

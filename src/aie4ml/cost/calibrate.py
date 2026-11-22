@@ -349,7 +349,7 @@ class Plan:
             for point in self.lattice
         ]
         with ProcessPoolExecutor(max_workers=self.jobs) as pool:
-            designs = list(pool.map(_survey, jobs, chunksize=16))
+            designs = list(pool.map(_survey, jobs))  # one at a time: a lattice's costliest points lie together
         seen = set()
         for job, design in zip(jobs, designs):
             if design is None:
@@ -360,6 +360,9 @@ class Plan:
             seen.add(coordinate)
             self.choices.setdefault(design['group'], design['choice'])
             self.surveyed.setdefault((design['group'], design['length']), []).append(design)
+        # the region names its op type's features: of them, those the variant's kernels hold
+        held = {name for designs in self.surveyed.values() for d in designs for name in d['features']}
+        self.region = {name: least for name, least in self.region.items() if name in held}
 
     def largest_design(self) -> Optional[Dict]:
         """The single-kernel design of most work among every legal one, which preflight reads first (`_preflight`)."""
@@ -464,7 +467,7 @@ def _survey(job: Tuple) -> Optional[Dict]:
     name = f'{variant.op_type}_{_digest([variant_id, choice, point, length])}'
     try:  # the model builder refuses a point it has no valid model of; lowering, one it cannot build
         model, directives, _ = DESCRIPTORS[variant.op_type].space.build(name, {**choice, **point}, length, variant)
-        m = _lowered(model, directives, part, name, out)
+        m = _lowered(model, directives, part, name, out, tiles=_directed_tiles(directives))
     except UNBUILT:
         return None
     kernels = []
@@ -764,7 +767,7 @@ def _measure(job, out: Path) -> Dict[str, Dict]:
     report = json.loads((project / 'Work' / 'reports' / 'compiler_report.json').read_text())
     instances = {sanitize_identifier(inst.name): inst for inst in m.context.ir.execution}
     found = {}
-    for kernel in compiled_kernels(report):
+    for kernel in compiled_kernels(report, {k: v for d in DESCRIPTORS.values() for k, v in d.roles.items()}):
         spec = kernel_specialization(instances[kernel.graph])
         role = kernel.role
         if role is None:  # a kernel no cascade specialises: the one tile of its graph
@@ -812,11 +815,21 @@ def _measured(project: Path) -> Optional[Dict[str, float]]:
     return None if cycles is None or interval is None else {'latency': float(cycles), 'interval': float(interval)}
 
 
-def _lowered(model, directives, part: str, name: str, out: Path, written: bool = False):
-    """The model lowered, and with `written` its project written too, which a build then compiles as is."""
+def _directed_tiles(directives: Mapping[str, Mapping]) -> Optional[int]:
+    """The tiles the layers' parallelism directives give them, or None where one has none: a survey model's design
+    is its variant's one op, so lowering that would split it into other ops is refused at once, not searched."""
+    pars = [d.get('parallelism') for d in directives.values()]
+    return None if not pars or None in pars else sum(int(p['cas_num']) * int(p['cas_length']) for p in pars)
+
+
+def _lowered(model, directives, part: str, name: str, out: Path, written: bool = False, tiles: Optional[int] = None):
+    """The model lowered, its design within `tiles` (AIEConfig MaxTiles) where given, and with `written` its project
+    written too, which a build then compiles as is."""
     from ..frontends.onnx import from_onnx
 
     config = {'Part': part, 'AIEConfig': {'Iterations': ITERATIONS}, 'LayerDirectives': directives}
+    if tiles is not None:
+        config['AIEConfig']['MaxTiles'] = tiles
     aie_model = from_onnx(model, config, output_dir=out / name, project_name=name)
     with _quiet():
         return aie_model.write() if written else aie_model.run_pipeline()

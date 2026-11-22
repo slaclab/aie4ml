@@ -139,13 +139,13 @@ def kernel_specialization(inst) -> KernelSpecialization:
 
 
 def _schedule(inst) -> Dict[str, Any]:
-    """The instance's cost features, the named workload fields of its complete kernel parameters, and its group:
+    """The instance's cost features, the named workload fields its complete kernel parameters hold, and its group:
     every other field, but those its op type's spec names as not setting the kernel's code."""
     spec = DESCRIPTORS.get(inst.variant.op_type)
     if spec is None:
         return {'coordinate': None, 'group': None, 'features': None, 'trips': None, 'defaults': {}}
     params = _flat(_canonical(inst.variant.kernel_params(inst.node, inst.config)))
-    features = {path: int(params[path]) for path in spec.features}
+    features = {path: int(params[path]) for path in spec.features if path in params}
     group = {
         path: value
         for path, value in params.items()

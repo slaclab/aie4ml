@@ -290,6 +290,69 @@ def test_x86_matches_the_kernels_arithmetic(case, tmp_path):
     assert np.abs(want - graph).max() <= 2
 
 
+def _heads(scales, tokens: int = 32, head_dim: int = 16):
+    """Two heads of one x, each at fixed points of its own, as a model exported head by head quantizes them --
+    `scales` per head: (Q, K and V's fraction bits, the logits', the output's) -- concatenated at OUT_FRAC into the
+    output projection."""
+    nodes, inits = [], [*qparams('x'), *qparams('cato', frac=OUT_FRAC), *qparams('wo'), *qparams('yo', frac=2)]
+    dq(nodes, 'x_q', 'x', 'x')
+    for h, (qkv, logits, out) in enumerate(scales):
+        for seed, role in enumerate('qkv', 1 + 3 * h):
+            name = f'h{h}{role}'
+            dq(nodes, f'{name}_w_q', f'{name}_w', f'{name}_w')
+            nodes.append(helper.make_node('MatMul', ['x', f'{name}_w'], [f'{name}_mm'], name=name))
+            qdq(nodes, f'{name}_mm', name, f'{name}o')
+            weights = np.random.default_rng(seed).integers(-3, 4, size=(FEATURES, head_dim), dtype=np.int8)
+            inits += [*qparams(f'{name}_w'), *qparams(f'{name}o', frac=qkv)]
+            inits.append(numpy_helper.from_array(weights, f'{name}_w_q'))
+        nodes.append(helper.make_node('Transpose', [f'h{h}k'], [f'h{h}k_t'], perm=[1, 0], name=f'k_t{h}'))
+        nodes.append(helper.make_node('MatMul', [f'h{h}q', f'h{h}k_t'], [f'h{h}s_mm'], name=f'scores{h}'))
+        qdq(nodes, f'h{h}s_mm', f'h{h}s', f'h{h}so')
+        nodes.append(helper.make_node('Softmax', [f'h{h}s'], [f'h{h}p_sm'], name=f'attn{h}', axis=-1))
+        qdq(nodes, f'h{h}p_sm', f'h{h}p', f'h{h}po')
+        nodes.append(helper.make_node('MatMul', [f'h{h}p', f'h{h}v'], [f'h{h}c_mm'], name=f'ctx{h}'))
+        qdq(nodes, f'h{h}c_mm', f'h{h}c', f'h{h}co')
+        inits += [*qparams(f'h{h}so', frac=logits), *qparams(f'h{h}po', frac=8, unsigned=True)]
+        inits += qparams(f'h{h}co', frac=out)
+    nodes.append(helper.make_node('Concat', ['h0c', 'h1c'], ['cat_f'], name='merge', axis=-1))
+    qdq(nodes, 'cat_f', 'cat', 'cato')
+    weights = np.random.default_rng(9).integers(-2, 3, size=(2 * head_dim, FEATURES), dtype=np.int8)
+    inits.append(numpy_helper.from_array(weights, 'wo_q'))
+    dq(nodes, 'wo_q', 'wo', 'wo')
+    nodes.append(helper.make_node('MatMul', ['cat', 'wo'], ['y_mm'], name='out'))
+    qdq(nodes, 'y_mm', 'y', 'yo')
+    return make_model(
+        'heads_apart',
+        nodes=nodes,
+        inputs=[('x_q', TensorProto.INT8, [tokens, FEATURES])],
+        outputs=[('y', TensorProto.FLOAT, [tokens, FEATURES])],
+        initializers=inits,
+    )
+
+
+@pytest.mark.requires_vitis
+def test_heads_quantized_apart_each_compute_at_their_own_fixed_points(tmp_path):
+    """Each head is its own op, its shifts its own scales': x86 within a code or two of the graph."""
+    model = _heads(((4, 3, OUT_FRAC), (2, 1, OUT_FRAC)))
+    aie_model = from_onnx(model, {'Part': AIE_MLV2, 'AIEConfig': {'Iterations': 1}}, output_dir=tmp_path / 'proj')
+    aie_model.compile()
+    ops = [n.op_type for n in aie_model.context.ir.logical if not n.is_folded_view]
+    assert ops == ['attention', 'attention', 'dense']
+    heads = [config_of(aie_model.context, f'attn{h}_aie') for h in range(2)]
+    assert heads[0].projection_shifts != heads[1].projection_shifts
+    assert (heads[0].score_shift, heads[0].out_shift) != (heads[1].score_shift, heads[1].out_shift)
+    feeds = {'x_q': np.random.default_rng(5).integers(-40, 40, size=(32, FEATURES), dtype=np.int8)}
+    got = np.asarray(aie_model.predict(feeds, simulator='x86', quantize_in=False, dequantize_out=False), np.int64)
+    want = np.clip(np.rint(onnx_session(model).run(None, feeds)[0] * 2**2), -128, 127).astype(np.int64)
+    assert np.abs(got.reshape(want.shape) - want).max() <= 2
+
+
+def test_heads_merged_from_outputs_quantized_apart_are_refused(tmp_path):
+    """The merge of the heads reads one precision: heads whose outputs are quantized apart are refused."""
+    with pytest.raises(ValueError, match='identical precision contracts'):
+        lower(_heads(((4, 3, 6), (2, 2, 4))), tmp_path, part=AIE_MLV2)
+
+
 def test_a_recorded_head_is_built_again_place_for_place(tmp_path):
     """design_directives pins the fused head's place too, which leaves it fused: a Softmax's placement is the op's."""
     config = {'Part': AIE_MLV2, 'AIEConfig': {'Iterations': 1}}

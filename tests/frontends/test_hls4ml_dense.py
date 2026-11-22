@@ -340,8 +340,8 @@ def test_an_alpha_scaled_dense_matches_qkeras(tmp_path):
 
 @pytest.mark.aie_ir
 def test_a_keras_add_lowers_to_the_aie_add_and_other_merges_are_refused(tmp_path):
-    """hls4ml calls a Keras Add a Merge layer with op 'add': it lowers to the AIE add, its operands in order. No AIE
-    kernel implements another merge."""
+    """hls4ml calls a Keras Add a Merge layer with op 'add': it lowers to the AIE add, which the Dense producing its
+    first operand fuses, the second its residual. No AIE kernel implements another merge."""
     _np, hls4ml, keras, qkeras = _imports()
     q8 = qkeras.quantized_bits(8, 0, alpha=1)
 
@@ -358,9 +358,8 @@ def test_a_keras_add_lowers_to_the_aie_add_and_other_merges_are_refused(tmp_path
             model, hls_config=cfg, output_dir=str(tmp_path / name), project_name=name, backend='aie', batch_size=8
         )
 
-    add = get_backend_context(convert(keras.layers.Add, 'add')).ir.execution.get('sum_aie')
-    assert add.node.op_type == 'add'
-    assert [(item.tensor, item.role) for item in add.inputs] == [('layer3_out', 'lhs'), ('layer4_out', 'rhs')]
+    fc_a = get_backend_context(convert(keras.layers.Add, 'add')).ir.execution.get('fc_a_aie')
+    assert [(item.tensor, item.role) for item in fc_a.inputs] == [('layer2_out', 'lhs'), ('layer4_out', 'residual')]
     with pytest.raises(NotImplementedError, match="merge operation 'multiply' is not supported"):
         convert(keras.layers.Multiply, 'multiply')
 

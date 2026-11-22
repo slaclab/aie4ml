@@ -23,6 +23,7 @@ from .passes import (
     TimeDesign,
     VerifyPhysicalPlan,
     absorb_projections,
+    fuse_residuals,
 )
 
 DEFAULT_PIPELINE = (
@@ -49,6 +50,6 @@ DEFAULT_PIPELINE = (
     TimeDesign,
 )
 
-# Rewrites the design search weighs (ChooseParallelism): each graph is searched with and without it, and the better
-# ranking design kept.
-SEARCHED_REWRITES = (absorb_projections,)
+# Rewrites the design search weighs (ChooseParallelism): the graph is searched with every combination of them, and the
+# best ranking design kept.
+SEARCHED_REWRITES = (absorb_projections, fuse_residuals)

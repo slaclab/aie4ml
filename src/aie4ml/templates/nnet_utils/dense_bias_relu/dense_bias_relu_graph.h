@@ -23,6 +23,7 @@ struct dense_buffer_kernels {
   using middle = dense_middle<ConfigT>;
   using last = dense_last<ConfigT>;
   static constexpr const char* source = "dense_bias_relu.cpp";
+  static constexpr const char* last_source = source;  // a chain's last kernel's (a residual's: its own)
   static constexpr unsigned OUT_ROWS = ConfigT::padded_independent_extent;
 };
 
@@ -33,6 +34,7 @@ struct dense_buffer_kernels<ConfigT, 1> {
   using middle = dense_vector_middle<ConfigT>;
   using last = dense_vector_last<ConfigT>;
   static constexpr const char* source = "dense_vector.cpp";
+  static constexpr const char* last_source = source;
   static constexpr unsigned OUT_ROWS = ConfigT::padded_independent_extent;
 };
 
@@ -43,6 +45,7 @@ struct dense_buffer_kernels<ConfigT, 4> {
   using middle = dense_block4x2_middle<ConfigT>;
   using last = dense_block4x2_last<ConfigT>;
   static constexpr const char* source = "dense_block4x2.cpp";
+  static constexpr const char* last_source = source;
   static constexpr unsigned OUT_ROWS = ConfigT::padded_independent_extent;
 };
 
@@ -54,6 +57,7 @@ struct dense_pool_kernels {
   using middle = dense_pool_middle<ConfigT>;
   using last = dense_pool_last<ConfigT>;
   static constexpr const char* source = "dense_pool.cpp";
+  static constexpr const char* last_source = source;
   static constexpr unsigned OUT_ROWS = ConfigT::POOL_EXTENT;
 };
 
@@ -165,7 +169,8 @@ void place_graph(int COL_START, int ROW_START)
         int col = idx % CAS_LENGTH;
         int row = idx / CAS_LENGTH;
         const bool stream_core = STREAM_IN || (STREAM_OUT && col == CAS_LENGTH - 1);
-        source(kk[idx])        = stream_core ? "dense_bias_relu_stream.cpp" : BufferKernels::source;
+        source(kk[idx])        = stream_core ? "dense_bias_relu_stream.cpp"
+                                 : col == CAS_LENGTH - 1 ? BufferKernels::last_source : BufferKernels::source;
         runtime<ratio>(kk[idx]) = 1.0;
         single_buffer(kk[idx].in[1]);
         connect<parameter>(wts[idx], async(kk[idx].in[1]));

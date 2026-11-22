@@ -24,10 +24,10 @@ for the graph, not per layer: one search with every layer's own microtile, and o
 (`_block_heights`), each layer offering it taking it -- none repeating another's constraint program. Their designs are
 built in one order, of their bounds (`_best_buildable`).
 
-A rewrite that pays only in some designs (`pipeline.SEARCHED_REWRITES`) is searched with and without, the designs of
-both graphs built in that one order, each graph within its own AIEConfig SearchBuilds, so a graph none of whose designs
-ranks better than one built builds none (`ctx.ir.optimizer['rewrites']` names the graph kept); the graph before it
-stays in `ctx.ir.plain` for a rerun.
+A rewrite that pays only in some designs (`pipeline.SEARCHED_REWRITES`) is searched with and without, in every
+combination with the others, the designs of all the graphs built in that one order, each graph within its own AIEConfig
+SearchBuilds, so a graph none of whose designs ranks better than one built builds none (`ctx.ir.optimizer['rewrites']`
+names the rewrites of the graph kept); the graph before them stays in `ctx.ir.plain` for a rerun.
 """
 
 from __future__ import annotations
@@ -381,10 +381,11 @@ class ChooseParallelism(AIEPass):
             flush=True,
         )
         graphs = [(ctx, ())]
-        for rewrite in SEARCHED_REWRITES:
-            trial = copy.deepcopy(ctx)
-            if rewrite(trial):
-                graphs.append((trial, (rewrite.__name__,)))
+        for rewrite in SEARCHED_REWRITES:  # each on every graph so far: every combination of them
+            for graph, rewrites in list(graphs):
+                trial = copy.deepcopy(graph)
+                if rewrite(trial):
+                    graphs.append((trial, (*rewrites, rewrite.__name__)))
         searched, failures = [], []  # each graph's searches, or why it has none
         for graph, rewrites in graphs:
             try:

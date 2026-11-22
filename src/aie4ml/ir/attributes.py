@@ -44,6 +44,14 @@ class FusedPool:
 
 
 @dataclass(frozen=True)
+class FusedResidual:
+    """The Add of a residual fused into the node's output: its rows, rounded in `input_precision`, as the Add read
+    them, plus its 'residual' input."""
+
+    input_precision: Any
+
+
+@dataclass(frozen=True)
 class OutputView:
     """The view of its output the node writes in place of the tensor (`OUTPUT_VIEWS`)."""
 

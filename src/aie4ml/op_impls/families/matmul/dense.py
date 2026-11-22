@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 from typing import Any, ClassVar, Dict
 
 import numpy as np
@@ -15,7 +16,15 @@ from ....ir.graph import (
     shard_major_order,
 )
 from ....quant_utils import quantize_to_int
-from ...base import OpImplVariant, StreamLocation, cascade_locations, cascade_ports, rom_artifact
+from ...base import (
+    PING_PONG_BANKS,
+    BufferLocation,
+    OpImplVariant,
+    StreamLocation,
+    cascade_locations,
+    cascade_ports,
+    rom_artifact,
+)
 from ...common_types import PORT_KIND_BUFFER, PORT_KIND_STREAM, PortBinding, PortMap
 from ...registry import register_variant
 from ...utils import ParallelismConfig, inherited_microtile
@@ -24,6 +33,7 @@ from ...utils.precision import (
     element_bytes,
     resolve_accumulator_output_shift,
     resolve_bias_dtype,
+    resolve_exact_storage_dtype,
     resolve_operand_precision,
     resolve_output_scale_shift,
 )
@@ -42,7 +52,7 @@ from .common import (
     pack_vector_by_n_slice,
     requested_contract,
 )
-from .config import DenseConfig, DenseFlags, DensePoolConfig
+from .config import DenseConfig, DenseFlags, DensePoolConfig, DenseResidualConfig
 from .resolver import _build_matmul_io_views, _resolve_parallelism, _resolve_tile_cfg, matmul_dims
 
 POOL_SELECTOR_ROWS = 8  # code rows one selector product sums (dense_pool.cpp): the K of its M x 8 x N mmul
@@ -187,9 +197,9 @@ class _DenseVariantBase(_MatmulFamilyVariantBase):
         rhs_tensor = input_tensor_for_role(node, 'rhs')
         is_float = isinstance(lhs_tensor.precision, FloatIntent)
 
-        # the accumulators convert to the rows' lane: the output's, or the one a fused pool reads them in
-        pool = node.attributes.get('fused_pool')
-        rows_precision = node.outputs[0].precision if pool is None else pool.input_precision
+        # the accumulators convert to the rows' lane: the output's, or the one a fused pool or residual reads them in
+        fused = node.attributes.get('fused_pool') or node.attributes.get('fused_residual')
+        rows_precision = node.outputs[0].precision if fused is None else fused.input_precision
         shift = (
             0
             if is_float
@@ -460,6 +470,106 @@ class DenseRowWiseOpImplVariant(_DenseVariantBase):
             )
             packed_B = np.repeat(packed_B, cas_num, axis=0)
         return {'packed_weights': packed_W, 'packed_bias': packed_B}
+
+
+class _ResidualDenseMixin:
+    """A Dense fused with the Add of a residual (dense_residual.cpp, dense_residual_graph.h): each chain's last
+    kernel reads the residual's share of its output on `in2`, staged as that output leaves, in its own tile's
+    `PING_PONG_BANKS` crossed with the buffers there, and adds it to its rows as add.v1 adds them."""
+
+    supported_fusions = _DenseVariantBase.supported_fusions | {'residual'}
+    graph_header = 'dense_residual_graph.h'
+    graph_name = 'dense_residual_graph'
+
+    def matches(self, node: OpNode, device, directives) -> bool:
+        return super().matches(node, device, directives) and 'fused_residual' in node.attributes
+
+    def resolve(self, node: OpNode, device, directives, input_contracts) -> DenseConfig:
+        config = super().resolve(node, device, directives, input_contracts)
+        if config.row_blocks == 1:
+            raise ConfigRefused(f'{node.name}: a residual adds to two or four row microtiles a step, not one.')
+        residual = _residual(node)
+        precision = {
+            **config.precision,
+            'rows': resolve_exact_storage_dtype(
+                node.attributes['fused_residual'].input_precision, namespace='rows', layer_name=node.name
+            ),
+            'residual': resolve_exact_storage_dtype(residual.precision, namespace='residual', layer_name=node.name),
+        }
+        output = config.io_views[node.outputs[0].name]
+        return dataclasses.replace(config, precision=precision, io_views={**config.io_views, residual.name: output})
+
+    def validate_config(self, node: OpNode, config: DenseConfig, device) -> None:
+        """A residual buffer and the output's (or, where a kernel reads its input in its own tile, the input's) fit one
+        bank together."""
+        super().validate_config(node, config, device)
+        _residual_config(node, config)
+        lhs_view = config.io_views[input_tensor_for_role(node, 'lhs').name]
+        rows, n = self.kernel_outer_extent(lhs_view), int(config.io_views[node.outputs[0].name].tile_inner)
+        tile = rows * n * element_bytes(config.precision['residual'])
+        beside = rows * max(
+            n * element_bytes(config.precision['output']),
+            int(lhs_view.tile_inner) * element_bytes(config.precision['lhs']),
+        )
+        if tile + beside > int(config.bank_mem_bytes):
+            raise ConfigRefused(
+                f'{node.name}: its residual tile of {tile} bytes and the {beside} bytes beside it overflow a bank.'
+            )
+
+    def kernel_params(self, node, config):
+        return {**super().kernel_params(node, config), 'residual': _residual_config(node, config)}
+
+    def describe_input_staging(self, node, config, tensor_name, port):
+        if tensor_name != _residual(node).name:
+            return super().describe_input_staging(node, config, tensor_name, port)
+        staging = self.describe_output_staging(node, config, node.outputs[0].name, port)
+        return dataclasses.replace(staging, access='read', boundary_dimension=staging.io_boundary_dimension)
+
+    def buffer_locations(self, node, config, anchor_row):
+        last = [
+            (port, row, kernel) for group, port, row, kernel, _ in cascade_ports(config, anchor_row) if group == 'out1'
+        ]
+        residual = tuple(
+            BufferLocation('in2', port, kernel, row, PING_PONG_BANKS[::-1], (kernel, row)) for port, row, kernel in last
+        )
+        return (*super().buffer_locations(node, config, anchor_row), *residual)
+
+    def build_ports(self, node: OpNode, config: DenseConfig):
+        ports = super().build_ports(node, config)
+        length, chains = int(config.parallelism.cas_length), int(config.parallelism.cas_num)
+        endpoints = tuple((f'kk[{chain * length + length - 1}].in[3]',) for chain in range(chains))
+        inputs = {**ports.inputs, _residual(node).name: PortBinding('in2', chains, PORT_KIND_BUFFER, endpoints)}
+        return PortMap(inputs=inputs, outputs=ports.outputs)
+
+
+@register_variant
+class DenseResidualOpImplVariant(_ResidualDenseMixin, DenseOpImplVariant):
+    variant_id = 'dense.b.r.residual.v1'
+
+
+@register_variant
+class DenseRowWiseResidualOpImplVariant(_ResidualDenseMixin, DenseRowWiseOpImplVariant):
+    variant_id = 'dense.b.r.row.residual.v1'
+
+
+def _residual(node):
+    return input_tensor_for_role(node, 'residual')
+
+
+def _residual_config(node, config: DenseConfig) -> DenseResidualConfig:
+    """The fused Add's arithmetic, as add.v1 resolves it: the coarser of the rows and the residual shifted onto the
+    finer one's fixed point, where their sum is exact, then converted to the output's."""
+    rows, residual = config.precision['rows'], config.precision['residual']
+    fracs = [int(rows.frac), int(residual.frac), int(config.precision['output'].frac)]
+    rows_shift, residual_shift, shift = (max(fracs[:2]) - frac for frac in fracs)
+    if shift < 0:
+        raise ValueError(f'{node.name}: output frac {fracs[2]} is finer than its rows and residual {fracs[:2]}.')
+    if (
+        max(rows_shift, residual_shift)
+        > int(config.accumulator_tag[3:]) - max(int(rows.width), int(residual.width)) - 1
+    ):
+        raise ValueError(f'{node.name}: aligning fixed points {fracs[:2]} overflows its {config.accumulator_tag}.')
+    return DenseResidualConfig(rows_shift, residual_shift, shift)
 
 
 def _pool_shift(node) -> int:

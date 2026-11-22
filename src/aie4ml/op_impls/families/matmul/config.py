@@ -44,6 +44,17 @@ class DensePoolConfig:
 
 
 @dataclass(frozen=True)
+class DenseResidualConfig:
+    """The Add of a residual fused into the Dense (dense_residual.cpp): its rows (precision 'rows') and the residual
+    ('residual'), each shifted onto the finer of their fixed points (`rows_shift`, `residual_shift`), their sum
+    converted at `shift`, as add.v1 adds them."""
+
+    rows_shift: int
+    residual_shift: int
+    shift: int
+
+
+@dataclass(frozen=True)
 class DenseConfig:
     precision: Dict[str, Any]
     parallelism: ParallelismConfig

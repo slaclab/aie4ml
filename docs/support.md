@@ -39,8 +39,8 @@ placement shares each can all be shared at once only placement tells, so on a cr
 better than they place: at most `SearchBuilds` designs are built (default 4), and the best of them is kept, not proven
 the best. A design placement finds no placement for within its time is cut as one it cannot place, and the design
 kept is then not proven the best. A rewrite that pays only in some designs (an attention head absorbing its
-projections) is searched with and without, the designs of both graphs built in this one order, each graph within
-its own builds.
+projections, a residual sum fused into its Dense) is searched with and without, in every combination, the designs of
+every graph built in this one order, each graph within its own builds.
 
 A layer's split can be fixed per layer (`LayerDirectives` in the ONNX config, or the hls4ml layer config); the
 compiler keeps what is given and chooses the rest:
@@ -61,6 +61,10 @@ the same model with them builds that design again, place for place.
   and bfloat16 on AIE-ML and AIE-MLv2; FP8 E4M3 on AIE-MLv2. int8 × int16 is refused on every generation.
 - **Dense** has constant weights, an optional bias and a fused ReLU. **MatMul** multiplies two activations; its
   right operand is 2-D and may be broadcast across the left operand's leading axes. A batched right operand is refused.
+- **Residual sum**: an Add of a quantized Dense's output, read nowhere else, and another tensor of its shape may fuse
+  into the Dense, which rounds its rows as the Add read them and adds the residual in its last kernel, exactly as the
+  Add would; the design search keeps it fused where that design is better. The Add stays where it applies a ReLU,
+  either operand is read through a view, or the sum rounds otherwise than the rows.
 - **Transposed operands**: an activation operand read through a Transpose of its last two axes (a Dense or MatMul
   input, a MatMul's right operand such as Kᵀ in Q·Kᵀ) is read as its producer stores it, a microtile at a time, and
   transposed in registers. It hands over without a memory tile where the producer writes the consumer's microtiles
@@ -131,7 +135,8 @@ the same model with them builds that design again, place for place.
 
 Two inputs and the output of the same shape and storage type; no broadcasting. The inputs may be quantized apart (a
 residual sum): the coarser is shifted to the finer's fixed point, so the sum is exact. Parallel chains split the rows
-or the features (`cas_num`); there is no cascade.
+or the features (`cas_num`); there is no cascade. A residual sum of a Dense's output may fuse into the Dense (see
+Dense).
 
 ## LayerNorm
 

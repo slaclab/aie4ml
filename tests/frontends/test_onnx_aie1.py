@@ -615,9 +615,10 @@ def test_aie1_tiled_normalization_chain_uses_direct_acc48_kernels(tmp_path):
     execution = aie_model.context.ir.execution
     plan = aie_model.context.ir.physical.plan
 
-    # One-tile rows flow left to right on AIE too: on an odd row the core reaches east, so its input
-    # lives in its own tile and its output in the east neighbour's; on an even row, west and own.
-    for name in ('add_aie', 'layernorm_aie', 'softmax_aie'):
+    # The dense fuses the residual sum; one-tile rows flow left to right on AIE too: on an odd row the core reaches
+    # east, so its input lives in its own tile and its output in the east neighbour's; on an even row, west and own.
+    assert execution.get('dense_aie').variant.variant_id == 'dense.b.r.row.residual.v1'
+    for name in ('layernorm_aie', 'softmax_aie'):
         inst = execution.get(name)
         assert inst.config.alternating_horizontal is True
         for row, (input_col, output_col) in ((0, (-1, 0)), (1, (0, 1))):
@@ -629,13 +630,10 @@ def test_aie1_tiled_normalization_chain_uses_direct_acc48_kernels(tmp_path):
     assert execution.get('layernorm_aie').variant.variant_id == 'layer_norm.i8.tiled.v1'
     assert execution.get('softmax_aie').variant.variant_id == 'softmax.exp.i8.tiled.v1'
     assert plan['buffers'] == []
-    assert ('dense_aie.out1[0]', 'add_aie.in1[0]') in {
+    assert ('skip_dense_aie.out1[0]', 'dense_aie.in2[0]') in {
         (edge['source'], edge['target']) for edge in plan['direct_edges']
     }
-    assert ('skip_dense_aie.out1[0]', 'add_aie.in2[0]') in {
-        (edge['source'], edge['target']) for edge in plan['direct_edges']
-    }
-    assert ('add_aie.out1[0]', 'layernorm_aie.in1[0]') in {
+    assert ('dense_aie.out1[0]', 'layernorm_aie.in1[0]') in {
         (edge['source'], edge['target']) for edge in plan['direct_edges']
     }
     assert ('layernorm_aie.out1[0]', 'softmax_aie.in1[0]') in {

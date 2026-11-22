@@ -14,15 +14,24 @@ if TYPE_CHECKING:
 COMMON_DIRECTIVES = frozenset({'placement', 'io_route', 'ports'})
 # What a kernel may fuse, as the passes ask (`fuses`) and `fusions_of` names a node's: a variant declares from these.
 FUSIONS = frozenset(
-    {'bias', 'relu', 'output_scale', 'input_scale', 'apply_alpha', *(f'{kind}_pool' for kind in POOL_KINDS)}
+    {
+        'bias',
+        'relu',
+        'output_scale',
+        'input_scale',
+        'apply_alpha',
+        'residual',
+        *(f'{kind}_pool' for kind in POOL_KINDS),
+    }
 )
 
 
 def fusions_of(node: Any) -> frozenset:
     """What `node` carries that its kernel must implement, named as variants declare it (`supported_fusions`)."""
     fused = {scale for scale in ('output_scale', 'input_scale') if scale in node.attributes}
-    if has_input_role(node, 'bias'):
-        fused.add('bias')
+    for role in ('bias', 'residual'):
+        if has_input_role(node, role):
+            fused.add(role)
     activation = node.attributes.get('fused_activation')
     if activation is not None:
         fused.add(activation.activation)
@@ -172,11 +181,22 @@ def get_family_resolver_registry() -> FamilyResolverRegistry:
     return _GLOBAL_FAMILY_RESOLVER_REGISTRY
 
 
-def fuses(node: Any, capability: str) -> bool:
+def fuses(node: Any, capability: str, on_requested_ports: bool = False) -> bool:
     """Whether some variant of `node`'s family fuses `capability` or writes it as an output view; never for a graph
-    input (no node) or an op no family implements."""
+    input (no node) or an op no family implements. A fusion the graph can do without asks `on_requested_ports`: a
+    variant on the ports the node's directives ask (`requested_port_kinds`); one it cannot is refused, by name, at
+    resolution."""
     family = _GLOBAL_FAMILY_RESOLVER_REGISTRY.find(node.op_type) if node is not None else None
-    return family is not None and capability in family.supported_fusions | family.supported_output_views
+    if family is None:
+        return False
+    if not on_requested_ports:
+        return capability in family.supported_fusions | family.supported_output_views
+    ports = requested_port_kinds(node)
+    return any(
+        capability in variant.supported_fusions
+        for variant in family._variants()
+        if (variant.input_port_kind, variant.output_port_kind) == ports
+    )
 
 
 def family_resolver(*op_types: str):

@@ -495,7 +495,7 @@ def test_row_chains_gather_through_ordered_merges(tmp_path):
 
 
 def _residual_model(depth: int, tokens=16, features=64):
-    """d0 = Dense(x), then d0 + `depth` Dense after d0."""
+    """d0 = Dense(x), then d0 + `depth` Dense after d0: a sum the last of them fuses, reading d0 as its residual."""
     nodes, inits = [], [*qparams('x'), *qparams('res_o')]
     dq(nodes, 'x_q', 'x', 'x')
     skip = branch = _sized_dense(nodes, inits, 'x', 'd0', features, features, 0, 5)
@@ -512,13 +512,13 @@ def _residual_model(depth: int, tokens=16, features=64):
     )
 
 
-@pytest.mark.parametrize('depth', [1, 2])
+@pytest.mark.parametrize('depth', [2, 3])
 def test_a_skip_around_two_kernels_takes_a_memory_tile(tmp_path, depth):
-    """A direct leg holds two frames, so d0 would wait on its longer path into the Add every other frame: around two
-    kernels the skip takes a memory tile, which holds two more; around one it stays direct."""
+    """A direct leg holds two frames, so d0 would wait on its longer path into the sum every other frame: around two
+    kernels (d1, d2) the skip takes a memory tile, which holds two more; around one (d1) it stays direct."""
     ctx = lower(_residual_model(depth), tmp_path)
     readers = [r['target'] for b in ctx.ir.physical.plan['buffers'] if b['tensor'] == 'd0_mm' for r in b['readers']]
-    assert any(target.startswith('res_aie') for target in readers) == (depth == 2)
+    assert any(target.startswith(f'd{depth}_aie') for target in readers) == (depth == 3)
 
 
 def test_a_direct_route_one_end_asks_for_is_honoured(tmp_path):

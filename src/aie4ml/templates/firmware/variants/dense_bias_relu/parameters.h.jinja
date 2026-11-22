@@ -29,6 +29,15 @@ struct {{L.struct_name}} {
   static constexpr int POOL_EXTENT = {{P.pool.extent}};
   static constexpr int POOL_SHIFT = {{P.pool.shift}};
 {% endif %}
+{% if P.residual %}
+  // A fused Add of a residual (dense_residual.cpp): the rows, rows_t at SHIFT, and the residual, each shifted onto the
+  // finer fixed point of the two (ROWS_SHIFT, RESIDUAL_SHIFT), their sum result_t at SUM_SHIFT.
+  using rows_t = {{P.precision.rows.c_type}};
+  using residual_t = {{P.precision.residual.c_type}};
+  static constexpr int ROWS_SHIFT = {{P.residual.rows_shift}}, RESIDUAL_SHIFT = {{P.residual.residual_shift}};
+  static constexpr int SUM_SHIFT = {{P.residual.shift}};
+{{ buffer_locations('IN2_BUFFER_LOCATIONS', P.buffer_locations | selectattr('port_group', 'equalto', 'in2') | list) }}
+{% endif %}
   static constexpr int col_placement = {{L.placement.col}};
   static constexpr int row_placement = {{L.placement.row}};
   static constexpr int padded_independent_extent = {{P.full_outer}};

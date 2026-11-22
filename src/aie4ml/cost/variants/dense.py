@@ -11,9 +11,12 @@ from .onnx_models import dequantize, graph_input, model, quant, requantize, zero
 FRAC = 4
 
 
-def dense_layers(name: str, rows: int, widths, layers, point: Dict[str, Any]) -> Tuple[Any, Dict[str, Any], Dict]:
+def dense_layers(
+    name: str, rows: int, widths, layers, point: Dict[str, Any], residual: bool = False
+) -> Tuple[Any, Dict[str, Any], Dict]:
     """Dense layers L1, L2, ... from widths[0] to widths[-1] features through integer QDQ, each with the point's
-    operand widths, bias and ReLU; `layers` gives each its directives."""
+    operand widths, bias and ReLU; `layers` gives each its directives. With `residual`, the last one's output plus a
+    second input, r, of its shape: the sum the last layer fuses."""
     import numpy as np
     from onnx import helper, numpy_helper
 
@@ -42,8 +45,13 @@ def dense_layers(name: str, rows: int, widths, layers, point: Dict[str, Any]) ->
         if point['relu']:
             nodes.append(helper.make_node('Relu', [result], [f'mm{i}_r']))
             result = f'mm{i}_r'
-        nodes += requantize(result, f'a{i}', 'y' if last else f'a{i}')
+        nodes += requantize(result, f'a{i}', 'y' if last and not residual else f'a{i}')
     inputs = {'a0_q': (act, False, (rows, widths[0]))}
+    if residual:
+        inputs['r_q'] = (out, False, (rows, widths[-1]))
+        inits += [*quant('r', out, FRAC), *quant('y', out, FRAC)]
+        nodes += [dequantize('r', 'r'), helper.make_node('Add', [f'a{len(widths) - 1}', 'r'], ['sum'], name='residual')]
+        nodes += requantize('sum', 'y', 'y')
     graph = model(name, nodes, [graph_input(n, b, s, u) for n, (b, u, s) in inputs.items()], (rows, widths[-1]), inits)
     return graph, {f'L{i + 1}': directives for i, directives in enumerate(layers)}, zeros(inputs)
 
@@ -54,7 +62,8 @@ def _dense_model(name: str, point: Dict[str, Any], length: int, variant) -> Mode
         'ports': {'inputs': variant.input_port_kind, 'outputs': variant.output_port_kind},
         'parallelism': {'cas_num': 1, 'cas_length': length, 'contract': variant.contract},
     }
-    return dense_layers(name, point['rows'], (point['k'] * length, point['n']), [directives], point)
+    residual = 'residual' in variant.supported_fusions
+    return dense_layers(name, point['rows'], (point['k'] * length, point['n']), [directives], point, residual)
 
 
 DENSE = CostDescriptor(
@@ -77,6 +86,8 @@ DENSE = CostDescriptor(
         # the design's tensor names and routes; the kernel's own tile is its features
         'io_views',
         'io_route',
+        # a fused residual's shifts, as the Dense's own
+        'residual.*',
     ),
     space=CalibrationSpace(
         choices={

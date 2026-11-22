@@ -84,8 +84,10 @@ def test_quantizers_behind_a_bias_relu_and_scale_fold_into_the_dense_kernels(tmp
 
 
 def test_a_residual_aligns_its_operands_to_the_finer_fixed_point(tmp_path):
-    residual = lower(_model(), tmp_path, part=PART).ir.execution.get('residual_aie').config
-    assert (residual.lhs_shift, residual.rhs_shift, residual.shift) == (0, 2, 1)
+    """fc2 fuses the residual sum: its rows (2^-3) shift onto x's finer fixed point (2^-5), the sum to r's (2^-4)."""
+    fc2 = lower(_model(), tmp_path, part=PART).ir.execution.get('fc2_aie')
+    residual = fc2.variant.kernel_params(fc2.node, fc2.config)['residual']
+    assert (residual.rows_shift, residual.residual_shift, residual.shift) == (2, 0, 1)
 
 
 @pytest.mark.requires_vitis

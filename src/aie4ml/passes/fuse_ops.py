@@ -6,8 +6,8 @@ import numpy as np
 
 from ..aie_types import QuantIntent
 from ..ir import get_backend_context
-from ..ir.attributes import FusedActivation, FusedPool, OutputView
-from ..ir.graph import VIEW_REGROUP_ROWS
+from ..ir.attributes import FusedActivation, FusedPool, FusedResidual, OutputView
+from ..ir.graph import FOLDED_VIEWS, VIEW_REGROUP_ROWS, OpNode, input_tensor_for_role
 from ..op_impls.family_registry import fuses, get_family_resolver_registry
 from .base import AIEPass
 
@@ -144,6 +144,60 @@ class FuseOps(AIEPass):
         producer.attributes['output_view'] = OutputView(kind)
         graph.remove_node(node, mode='contract')
         return True
+
+
+def fuse_residuals(model_or_ctx) -> bool:
+    """Fuse each Add of a residual into the op producing its other operand, where that op's family fuses one
+    (`_fuse_residual`). The design search weighs it (`pipeline.SEARCHED_REWRITES`): the Add's tile and hand-over go,
+    but the op's last kernels do its work, which can lengthen the interval."""
+    graph = get_backend_context(model_or_ctx).ir.logical
+    changed = False
+    for add in [node for node in graph.nodes if node.op_type == 'add']:
+        changed = _fuse_residual(graph, add) or changed
+    return changed
+
+
+def _fuse_residual(graph, add) -> bool:
+    """An undirected Add, with no activation and no view of its operands, into the op producing one of them where
+    that op's family fuses a residual: the op rounds its rows as the Add read them (FusedResidual), adds the other
+    operand, the residual, and writes the sum. The Add stays where that op's rows are read elsewhere, it pools them,
+    adds a residual already or writes a view, it reads the residual itself, the residual is read through a view, or an
+    operand is not quantized alike in shape and rounding."""
+    if add.directives or add.attributes:
+        return False
+    out = add.outputs[0]
+    for role, other in (('lhs', 'rhs'), ('rhs', 'lhs')):
+        rows, residual = input_tensor_for_role(add, role), input_tensor_for_role(add, other)
+        producer = rows.producer
+        if not fuses(producer, 'residual', on_requested_ports=True) or graph.sole_consumer(rows) is not add:
+            continue
+        if {'fused_pool', 'fused_residual', 'output_view', 'io_view'} & set(producer.attributes):
+            continue
+        if residual in producer.inputs:
+            continue
+        if residual.producer is not None and residual.producer.op_type in FOLDED_VIEWS | {'transpose'}:
+            continue  # read through a view its readers fold
+        tensors = (rows, residual, out)
+        if len({tuple(t.shape) for t in tensors}) != 1 or not all(
+            isinstance(t.precision, QuantIntent) for t in tensors
+        ):
+            continue
+        if (rows.precision.rounding, rows.precision.saturation) != (out.precision.rounding, out.precision.saturation):
+            continue
+        fused = OpNode(
+            name=producer.name,
+            op_type=producer.op_type,
+            inputs=[*producer.inputs, residual],
+            outputs=[out],
+            attributes={**producer.attributes, 'fused_residual': FusedResidual(rows.precision)},
+            metadata=producer.metadata,
+            directives=producer.directives,
+            schedule=producer.schedule,
+            roles={**producer.roles, residual.name: 'residual'},
+        )
+        graph.replace_ops([producer, add], fused)
+        return True
+    return False
 
 
 def keeps_values(source, result) -> bool:

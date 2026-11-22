@@ -1,0 +1,167 @@
+"""A Dense fused with the Add of a residual (dense_residual.cpp, the search's `fuse_residuals` rewrite): two residual
+blocks, a = x + fc2(relu(fc1(x))) and out = fc3(relu(fc4(a))) + a, each sum's operands quantized apart. fc2 splits its
+columns over a chain of two kernels holding all 32 rows, which AIE-MLv2 steps four row microtiles at a time
+(dense_block4x2.cpp's loop); fc3 splits its rows over two chains of one kernel, 16 rows each, two microtiles a step.
+AIE1 splits every layer's rows over eight chains."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+from aie4ml.frontends.onnx import from_onnx
+from aie4ml.passes import ChooseParallelism, fuse_residuals
+from aie4ml.passes.base import run_aie_passes
+from aie4ml.pipeline import DEFAULT_PIPELINE
+from helpers import (
+    TensorProto,
+    assert_aie_matches_onnx,
+    dq,
+    helper,
+    lower,
+    make_model,
+    numpy_helper,
+    parallelism,
+    qdq,
+    qparams,
+)
+
+ROWS, FEATURES = 32, 32
+PARTS = {
+    'aie1': 'xcvp2802-vsva5601-2MHP-e-S',
+    'aie-ml': 'xcve2802-vsvh1760-2mp-e-s',
+    'aie-mlv2': 'xc2ve3858-ssva2112-2mp-e-s',
+}
+DIRECTIVES = {'fc2': parallelism(1, cas_length=2, contract='inner'), 'fc3': parallelism(2, contract='outer')}
+# AIE1 has no memory tile to re-tile between those splits: every layer splits its rows as the one before it
+AIE1_DIRECTIVES = {name: parallelism(8, contract='outer') for name in ('fc1', 'fc2', 'fc3', 'fc4')}
+
+
+def _model(sum_read_elsewhere=False):
+    rng = np.random.default_rng(11)
+    nodes: list = []
+    dq(nodes, 'x_q', 'x', 'x')
+    initializers = [*qparams('x', frac=5), *qparams('a', frac=4), *qparams('out', frac=4)]
+    for block, (source, rows_frac, sum_name, rows_first) in enumerate((('x', 3, 'a', False), ('a', 2, 'out', True))):
+        up, down = ('fc1', 'fc2') if block == 0 else ('fc4', 'fc3')
+        for name in (up, down):
+            dq(nodes, f'{name}_w_q', f'{name}_w', f'{name}_w')
+            initializers += [
+                *qparams(f'{name}_w', frac=7),
+                numpy_helper.from_array(rng.integers(-64, 64, (FEATURES, FEATURES), dtype=np.int8), f'{name}_w_q'),
+            ]
+        dq(nodes, f'{up}_b_q', f'{up}_b', f'{up}_b')
+        initializers += [
+            *qparams(f'{up}_b', frac=5),
+            numpy_helper.from_array(rng.integers(-32, 32, FEATURES, dtype=np.int8), f'{up}_b_q'),
+            *qparams(f'{up}_h', frac=8, unsigned=True),
+            *qparams(f'{down}_y', frac=rows_frac),
+        ]
+        nodes += [
+            helper.make_node('MatMul', [source, f'{up}_w'], [f'{up}_mm'], name=up),
+            helper.make_node('Add', [f'{up}_mm', f'{up}_b'], [f'{up}_biased'], name=f'{up}_bias'),
+            helper.make_node('Relu', [f'{up}_biased'], [f'{up}_relu'], name=f'{up}_relu'),
+        ]
+        qdq(nodes, f'{up}_relu', f'{up}_hd', f'{up}_h')
+        nodes.append(helper.make_node('MatMul', [f'{up}_hd', f'{down}_w'], [f'{down}_mm'], name=down))
+        qdq(nodes, f'{down}_mm', f'{down}_yd', f'{down}_y')
+        operands = [f'{down}_yd', source] if rows_first else [source, f'{down}_yd']
+        nodes.append(helper.make_node('Add', operands, [f'{sum_name}_sum'], name=f'{sum_name}_add'))
+        qdq(nodes, f'{sum_name}_sum', sum_name, sum_name)
+    outputs = [('out', TensorProto.FLOAT, [ROWS, FEATURES])]
+    if sum_read_elsewhere:
+        outputs.append(('fc2_yd', TensorProto.FLOAT, [ROWS, FEATURES]))
+    return make_model(
+        'dense_residual',
+        nodes=nodes,
+        inputs=[('x_q', TensorProto.INT8, [ROWS, FEATURES])],
+        outputs=outputs,
+        initializers=initializers,
+    )
+
+
+def _searched(model, tmp_path, part, directives=None):
+    """The graph the design search starts from, before the rewrites it weighs."""
+    config = {'Part': part, 'LayerDirectives': dict(directives or {})}
+    aie_model = from_onnx(model, config, output_dir=str(tmp_path / 'proj'), project_name='proj')
+    run_aie_passes(aie_model.context, [cls() for cls in DEFAULT_PIPELINE[: DEFAULT_PIPELINE.index(ChooseParallelism)]])
+    return aie_model.context
+
+
+def _adds(ctx):
+    return [node.name for node in ctx.ir.logical if node.op_type == 'add']
+
+
+def test_each_dense_fuses_the_sum_its_rows_alone_feed(tmp_path):
+    ctx = _searched(_model(), tmp_path, PARTS['aie-ml'], DIRECTIVES)
+    assert fuse_residuals(ctx) and [node.op_type for node in ctx.ir.logical] == ['dense'] * 4
+
+
+@pytest.mark.parametrize('generation', sorted(PARTS))
+def test_the_search_keeps_the_fused_sums_where_they_save_their_tiles(tmp_path, generation):
+    """The Vitis test below builds this design: the search's choice, in the default 'resource' ranking."""
+    directives = AIE1_DIRECTIVES if generation == 'aie1' else DIRECTIVES
+    ctx = lower(_model(), tmp_path, directives, part=PARTS[generation])
+    assert ctx.ir.optimizer['rewrites'] == ['fuse_residuals']
+    if generation != 'aie1':
+        variants = [ctx.ir.execution.get(name).variant.variant_id for name in ('fc2_aie', 'fc3_aie')]
+        assert variants == ['dense.b.r.residual.v1', 'dense.b.r.row.residual.v1']
+
+
+def test_rows_read_beyond_the_sum_keep_it_an_add(tmp_path):
+    ctx = _searched(_model(sum_read_elsewhere=True), tmp_path, PARTS['aie-ml'], DIRECTIVES)
+    fuse_residuals(ctx)
+    assert _adds(ctx) == ['a_add_aie']
+
+
+def test_a_dense_on_streams_keeps_its_sum_an_add(tmp_path):
+    """No stream variant fuses a residual: a Dense asked for stream ports leaves its sum to the Add."""
+    ctx = _searched(_model(), tmp_path, PARTS['aie-mlv2'], {'fc2': {'ports': {'outputs': 'stream'}}})
+    fuse_residuals(ctx)
+    assert _adds(ctx) == ['a_add_aie']
+
+
+def test_parallel_branches_each_fuse_one_sum(tmp_path):
+    """out = (h + fc2(relu(fc1(h)))) + fc4(relu(fc3(h))), as a block with parallel branches sums them: the first sum
+    fuses into fc2, the second, whose first operand fc2 writes, into fc4."""
+    rng = np.random.default_rng(13)
+    nodes: list = []
+    dq(nodes, 'x_q', 'h', 'x')
+    initializers = [*qparams('x', frac=5), *qparams('s1', frac=4), *qparams('out', frac=4)]
+    for up, down in (('fc1', 'fc2'), ('fc3', 'fc4')):
+        for name in (up, down):
+            dq(nodes, f'{name}_w_q', f'{name}_w', f'{name}_w')
+            initializers += [
+                *qparams(f'{name}_w', frac=7),
+                numpy_helper.from_array(rng.integers(-64, 64, (FEATURES, FEATURES), dtype=np.int8), f'{name}_w_q'),
+            ]
+        initializers += [*qparams(f'{up}_h', frac=8, unsigned=True), *qparams(f'{down}_y', frac=3)]
+        nodes += [
+            helper.make_node('MatMul', ['h', f'{up}_w'], [f'{up}_mm'], name=up),
+            helper.make_node('Relu', [f'{up}_mm'], [f'{up}_relu'], name=f'{up}_relu'),
+        ]
+        qdq(nodes, f'{up}_relu', f'{up}_hd', f'{up}_h')
+        nodes.append(helper.make_node('MatMul', [f'{up}_hd', f'{down}_w'], [f'{down}_mm'], name=down))
+        qdq(nodes, f'{down}_mm', f'{down}_yd', f'{down}_y')
+    nodes.append(helper.make_node('Add', ['h', 'fc2_yd'], ['s1_sum'], name='s1_add'))
+    qdq(nodes, 's1_sum', 's1', 's1')
+    nodes.append(helper.make_node('Add', ['s1', 'fc4_yd'], ['out_sum'], name='out_add'))
+    qdq(nodes, 'out_sum', 'out', 'out')
+    model = make_model(
+        'parallel_residual',
+        nodes=nodes,
+        inputs=[('x_q', TensorProto.INT8, [ROWS, FEATURES])],
+        outputs=[('out', TensorProto.FLOAT, [ROWS, FEATURES])],
+        initializers=initializers,
+    )
+    ctx = _searched(model, tmp_path, PARTS['aie-ml'])
+    assert fuse_residuals(ctx) and [node.op_type for node in ctx.ir.logical] == ['dense'] * 4
+    residuals = {n.name: [t.name for t in n.inputs if n.roles.get(t.name) == 'residual'] for n in ctx.ir.logical}
+    assert residuals == {'fc1_aie': [], 'fc2_aie': ['x_q'], 'fc3_aie': [], 'fc4_aie': ['s1_sum']}
+
+
+@pytest.mark.requires_vitis
+@pytest.mark.parametrize('generation', sorted(PARTS))
+def test_dense_residual_matches_onnx(tmp_path, generation):
+    feeds = {'x_q': np.random.default_rng(12).integers(-64, 64, size=(ROWS, FEATURES), dtype=np.int8)}
+    directives = AIE1_DIRECTIVES if generation == 'aie1' else DIRECTIVES
+    assert_aie_matches_onnx(_model(), feeds, directives, tmp_path, frac=4, max_code_diff=0, part=PARTS[generation])

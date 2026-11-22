@@ -8,7 +8,7 @@ from .fold_scale import FoldScale
 from .fold_views import FoldViewOps
 from .force_float_mode import ForceFloatMode
 from .fuse_attention import FuseAttention, absorb_projections
-from .fuse_ops import FuseOps
+from .fuse_ops import FuseOps, fuse_residuals
 from .pack import PackKernelArtifacts
 from .placement import PlaceKernels
 from .resolve import Resolve
@@ -31,6 +31,7 @@ __all__ = [
     'run_aie_passes',
     'FuseAttention',
     'absorb_projections',
+    'fuse_residuals',
     'FuseOps',
     'FoldApplyAlpha',
     'FoldBias',

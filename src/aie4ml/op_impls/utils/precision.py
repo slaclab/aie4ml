@@ -4,6 +4,7 @@ import math
 from typing import Any, Dict, Optional, Tuple
 
 from ...aie_types import FLOAT_FORMATS, AIEDataType, FloatIntent, QuantIntent, RoundingMode
+from ...errors import ConfigRefused
 from ...ir import input_role, input_tensor_for_role
 
 ROUNDING_TOKEN_MAP: Dict[RoundingMode, str] = {
@@ -135,6 +136,20 @@ def resolve_accumulator_output_shift(lhs_precision: Any, output_precision: Any, 
     if shift < 0:
         raise ValueError(f'output frac {out_frac} exceeds the accumulator frac {lhs_frac + rhs_frac}: no left shift.')
     return shift
+
+
+def aligned_sum_shifts(
+    name: str, fracs: Tuple[int, int, int], width: int, accumulator_tag: str
+) -> Tuple[int, int, int]:
+    """The shifts of an exact sum of two fixed-point terms of `width` bits and fraction bits `fracs[:2]`, into an
+    output of `fracs[2]`: the coarser term shifted onto the finer one's fixed point, where their sum is exact in
+    `accumulator_tag`, then shifted to the output's. Refused where the output is finer, or the alignment overflows."""
+    shifts = tuple(max(fracs[:2]) - frac for frac in fracs)
+    if shifts[2] < 0:
+        raise ConfigRefused(f'{name}: output frac {fracs[2]} is finer than both terms {list(fracs[:2])}.')
+    if max(shifts[:2]) > int(accumulator_tag[3:]) - width - 1:
+        raise ConfigRefused(f'{name}: aligning fixed points {list(fracs[:2])} overflows its {accumulator_tag}.')
+    return shifts
 
 
 def element_bytes(dtype: Optional[AIEDataType]) -> int:

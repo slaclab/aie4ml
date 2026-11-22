@@ -7,7 +7,7 @@ import numpy as np
 from ..aie_types import QuantIntent
 from ..ir import get_backend_context
 from ..ir.attributes import FusedActivation, FusedPool, FusedResidual, OutputView
-from ..ir.graph import FOLDED_VIEWS, VIEW_REGROUP_ROWS, OpNode, input_tensor_for_role
+from ..ir.graph import VIEW_REGROUP_ROWS, OpNode, input_tensor_for_role
 from ..op_impls.family_registry import fuses, get_family_resolver_registry
 from .base import AIEPass
 
@@ -161,8 +161,8 @@ def _fuse_residual(graph, add) -> bool:
     """An undirected Add, with no activation and no view of its operands, into the op producing one of them where
     that op's family fuses a residual: the op rounds its rows as the Add read them (FusedResidual), adds the other
     operand, the residual, and writes the sum. The Add stays where that op's rows are read elsewhere, it pools them,
-    adds a residual already or writes a view, it reads the residual itself, the residual is read through a view, or an
-    operand is not quantized alike in shape and rounding."""
+    adds a residual already or reads or writes through a view, it reads the residual itself, the residual is read
+    through a view, or an operand is not quantized alike in shape and rounding."""
     if add.directives or add.attributes:
         return False
     out = add.outputs[0]
@@ -175,7 +175,7 @@ def _fuse_residual(graph, add) -> bool:
             continue
         if residual in producer.inputs:
             continue
-        if residual.producer is not None and residual.producer.op_type in FOLDED_VIEWS | {'transpose'}:
+        if residual.producer is not None and residual.producer.is_folded_view:
             continue  # read through a view its readers fold
         tensors = (rows, residual, out)
         if len({tuple(t.shape) for t in tensors}) != 1 or not all(

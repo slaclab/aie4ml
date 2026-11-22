@@ -28,6 +28,7 @@ from ...utils import (
 from ...utils.io import view_perm, view_shape
 from ...utils.precision import (
     aie_rounding_token,
+    aligned_sum_shifts,
     infer_accumulator_tag,
     resolve_exact_storage_dtype,
     storage_bytes_for_spec,
@@ -185,15 +186,10 @@ class AddOpImplVariant(OpImplVariant):
         if is_float:
             shifts, accumulator_tag, rounding_mode = (0, 0, 0), 'accfloat', 'conv_even'
         else:
-            # The coarser operand is aligned to the finer one's fixed point, where their sum is exact.
-            fracs = [int(precision[role].frac) for role in ('lhs', 'rhs', 'output')]
-            shifts = tuple(max(fracs[:2]) - frac for frac in fracs)
+            fracs = tuple(int(precision[role].frac) for role in ('lhs', 'rhs', 'output'))
             accumulator_tag = infer_accumulator_tag(device, precision['lhs'], precision['rhs'])
+            shifts = aligned_sum_shifts(node.name, fracs, int(precision['lhs'].width), accumulator_tag)
             rounding_mode = aie_rounding_token(precision['output'])
-            if shifts[2] < 0:
-                raise ValueError(f'{node.name}: output frac {fracs[2]} is finer than both operands {fracs[:2]}.')
-            if max(shifts[:2]) > int(accumulator_tag[3:]) - int(precision['lhs'].width) - 1:
-                raise ValueError(f'{node.name}: aligning fixed points {fracs[:2]} overflows its {accumulator_tag}.')
 
         return AddConfig(
             precision=precision,

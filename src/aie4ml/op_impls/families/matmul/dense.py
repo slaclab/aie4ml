@@ -30,6 +30,7 @@ from ...registry import register_variant
 from ...utils import ParallelismConfig, inherited_microtile
 from ...utils.precision import (
     aie_rounding_token,
+    aligned_sum_shifts,
     element_bytes,
     resolve_accumulator_output_shift,
     resolve_bias_dtype,
@@ -560,16 +561,9 @@ def _residual_config(node, config: DenseConfig) -> DenseResidualConfig:
     """The fused Add's arithmetic, as add.v1 resolves it: the coarser of the rows and the residual shifted onto the
     finer one's fixed point, where their sum is exact, then converted to the output's."""
     rows, residual = config.precision['rows'], config.precision['residual']
-    fracs = [int(rows.frac), int(residual.frac), int(config.precision['output'].frac)]
-    rows_shift, residual_shift, shift = (max(fracs[:2]) - frac for frac in fracs)
-    if shift < 0:
-        raise ValueError(f'{node.name}: output frac {fracs[2]} is finer than its rows and residual {fracs[:2]}.')
-    if (
-        max(rows_shift, residual_shift)
-        > int(config.accumulator_tag[3:]) - max(int(rows.width), int(residual.width)) - 1
-    ):
-        raise ValueError(f'{node.name}: aligning fixed points {fracs[:2]} overflows its {config.accumulator_tag}.')
-    return DenseResidualConfig(rows_shift, residual_shift, shift)
+    fracs = (int(rows.frac), int(residual.frac), int(config.precision['output'].frac))
+    width = max(int(rows.width), int(residual.width))
+    return DenseResidualConfig(*aligned_sum_shifts(node.name, fracs, width, config.accumulator_tag))
 
 
 def _pool_shift(node) -> int:

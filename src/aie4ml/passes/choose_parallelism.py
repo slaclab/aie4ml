@@ -427,7 +427,6 @@ class ChooseParallelism(AIEPass):
         # The trial ranked the design's placement already: placement only lays it out.
         ctx.ir.physical.placements = built.ir.physical.placements
         ctx.ir.physical.estimate = built.ir.physical.estimate
-        ctx.ir.physical.timing = built.ir.physical.timing
         log.info('choose_parallelism: %s', ctx.ir.optimizer)
         return True
 

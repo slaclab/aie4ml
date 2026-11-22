@@ -58,10 +58,10 @@ def _routes(source, target):
         return [[]]
     if source is BELOW:
         col, row = target
-        return [_vertical(c, -1, row) + _lateral(c, col, row) for c in (col, col - 1, col + 1)]
+        return [_vertical(c, MEMTILE_ROW, row) + _lateral(c, col, row) for c in (col, col - 1, col + 1)]
     if target is BELOW:
         col, row = source
-        return [_lateral(col, c, row) + _vertical(c, row, -1) for c in (col, col - 1, col + 1)]
+        return [_lateral(col, c, row) + _vertical(c, row, MEMTILE_ROW) for c in (col, col - 1, col + 1)]
     (c1, r1), (c2, r2) = source, target
     routes = [_lateral(c1, c2, r1) + _vertical(c2, r1, r2), _vertical(c1, r1, r2) + _lateral(c1, c2, r2)]
     routes = routes[:1] if c1 == c2 or r1 == r2 else routes

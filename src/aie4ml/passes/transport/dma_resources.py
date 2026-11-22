@@ -1,8 +1,8 @@
 """Buffer descriptors a physical plan's DMAs use, counted from its finalized descriptors.
 
-Pure functions: a descriptor, the DMA kind's `DmaSpec` and the device give an exact BD count, measured against the
-AIE compiler's own allocation (Work/ps/c_rts/aie_control.cpp) on AIE1, AIE-ML and AIE-MLv2. Verification enforces
-the budgets; a descriptor form outside what was measured is an error, never a guess.
+Pure functions: a descriptor and the DMA kind's `DmaSpec` give an exact BD count, measured against the AIE compiler's
+own allocation (Work/ps/c_rts/aie_control.cpp) on AIE1, AIE-ML and AIE-MLv2. Verification enforces the budgets; a
+descriptor form outside what was measured is an error, never a guess.
 """
 
 from __future__ import annotations

@@ -47,7 +47,8 @@ RANKING = {
     ),
 }
 MODES = tuple(RANKING)
-# what of a design its placement decides (`PhysicalIR.estimate`), the rest of a ranking being its kernels' alone
+# what of a design its placement decides -- its copies (`PhysicalIR.estimate`), the latency and interval simulated
+# along it (`PhysicalIR.timing`) -- the rest of a ranking being its kernels' alone
 PLACED = ('latency', 'interval', 'copies')
 ALIASES = {'performance': 'throughput'}  # the mode's former name
 INTERVAL_TOLERANCE = 0.1  # cycle estimates this close the search cannot tell apart

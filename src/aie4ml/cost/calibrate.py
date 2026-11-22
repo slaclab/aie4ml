@@ -781,7 +781,7 @@ def _measure(job, out: Path) -> Dict[str, Dict]:
             plan, static, wrapper = None, None, None
         cycles = None
         if simulate and static is not None:
-            profile = run_profile(project, kernel.tile, plan.inlined)
+            profile = run_profile(project, kernel.tile, plan.inlined, plan.callees)
             if profile['instructions'] != static * profile['calls']:
                 raise RuntimeError(f'{name} {kernel.tile}: profiled instructions do not match its loop plan.')
             cycles = profile['cycles'] / profile['calls']

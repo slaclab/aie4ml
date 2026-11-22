@@ -7,7 +7,7 @@ import itertools
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional, Tuple
+from typing import Collection, Dict, Iterator, List, Optional, Tuple
 
 from .listing import WrapperLoop
 
@@ -72,9 +72,12 @@ def _instruction_profile(project: Path, tile: str) -> List[str]:
     return found[0]
 
 
-def run_profile(project: Path, tile: str, inlined: Optional[WrapperLoop] = None) -> Dict[str, int]:
+def run_profile(
+    project: Path, tile: str, inlined: Optional[WrapperLoop] = None, callees: Collection[int] = ()
+) -> Dict[str, int]:
     """Calls of the kernel's `run` on `tile` and the instructions and cycles they took in all, from the simulator's
-    instruction profile. Where the compiler inlined run into its wrapper, those of the wrapper's loop around it
+    instruction profile, with those of the functions it calls (`LoopPlan.callees`, by their first PC), which the
+    profile reports apart. Where the compiler inlined run into its wrapper, those of the wrapper's loop around it
     (`listing.wrapper_loop`), its own bundles a cycle each: a wait for a lock it takes stalls them, a few bundles on,
     where a run of its own would not see it, so their stalls are left out and the inlined loops' kept."""
     lines = _instruction_profile(project, tile)
@@ -82,24 +85,48 @@ def run_profile(project: Path, tile: str, inlined: Optional[WrapperLoop] = None)
     start = next((i for i, line in enumerate(lines) if line.startswith(function)), None)
     if start is None:
         raise RuntimeError(f'{project}: the instruction profile of {tile} holds no {function.split()[-1]}.')
+    details = {_low_pc(lines, i): i for i, line in enumerate(lines) if line.startswith('Function detail:')}
+    missing = sorted(set(callees) - set(details))
+    if missing:
+        raise RuntimeError(f'{project}: the instruction profile of {tile} holds no function at {missing}.')
+    called = [_totals(lines, details[pc]) for pc in callees]
+    called = {name: sum(totals[name] for totals in called) for name in ('Instruction-count', 'Cycle-count')}
     bundles = _bundles(lines, start)
     if inlined is None:
-        totals = {}
-        for line in itertools.takewhile(lambda line: not line.strip().startswith('-----'), lines[start:]):
-            if line.strip().startswith(('Cycle-count', 'Instruction-count')):
-                name, value = line.split(':')
-                totals[name.strip()] = int(value.split()[0])
-        calls = bundles[0][2]  # of run's first bundle
-        return {'calls': calls, 'instructions': totals['Instruction-count'], 'cycles': totals['Cycle-count']}
+        totals = _totals(lines, start)
+        return {
+            'calls': bundles[0][2],  # of run's first bundle
+            'instructions': totals['Instruction-count'] + called['Instruction-count'],
+            'cycles': totals['Cycle-count'] + called['Cycle-count'],
+        }
     looped = [bundle for bundle in bundles if inlined.first <= bundle[0] <= inlined.last]
     calls = {executions for pc, _, executions, _ in looped if pc in inlined.own}
     if len(calls) != 1:
         raise RuntimeError(f'{project}: the wrapper loop of {tile} does not run each of its own bundles once a call.')
     return {
         'calls': calls.pop(),
-        'instructions': sum(executions for _, _, executions, _ in looped),
-        'cycles': sum(executions if pc in inlined.own else cycles for pc, _, executions, cycles in looped),
+        'instructions': sum(executions for _, _, executions, _ in looped) + called['Instruction-count'],
+        'cycles': sum(executions if pc in inlined.own else cycles for pc, _, executions, cycles in looped)
+        + called['Cycle-count'],
     }
+
+
+def _totals(lines: List[str], start: int) -> Dict[str, int]:
+    """The cycle and instruction counts of the function detail at line `start`, over all its calls."""
+    totals = {}
+    for line in itertools.takewhile(lambda line: not line.strip().startswith('-----'), lines[start:]):
+        if line.strip().startswith(('Cycle-count', 'Instruction-count')):
+            name, value = line.split(':')
+            totals[name.strip()] = int(value.split()[0])
+    return totals
+
+
+def _low_pc(lines: List[str], start: int) -> Optional[int]:
+    """The first PC of the function detail at line `start`."""
+    for line in lines[start + 1 : start + 6]:
+        if line.strip().startswith('Low PC'):
+            return int(line.split(':')[1])
+    return None
 
 
 def _bundles(lines: List[str], start: int) -> List[Tuple[int, str, int, int]]:

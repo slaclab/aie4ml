@@ -1,10 +1,11 @@
 """A kernel's schedule, read from the AIE compiler's listing of its tile (`Work/aie/<tile>/Release/<tile>.lst`).
 
 Counts the static issue cycles of `run` per call: every bundle, times the trip counts of the hardware and software
-loops around it, each count traced by value to one immediate. Where the compiler inlined `run` into its wrapper
+loops around it, each count traced by value to one immediate; a function it calls is read in place, its loops nested
+where it is called and its counts traced through the caller's values. Where the compiler inlined `run` into its wrapper
 (`main`), it counts one call of the wrapper's loop around it instead, lock handling included. Anything it cannot account
-for completely -- a call, a conditional branch, an untraceable count, or a generation and compiler not checked against
-the simulator's instruction profiles (`CHECKED`) -- refuses rather than guesses.
+for completely -- a call to no function of the listing, a conditional branch, an untraceable count, or a generation
+and compiler not checked against the simulator's instruction profiles (`CHECKED`) -- refuses rather than guesses.
 """
 
 from __future__ import annotations
@@ -38,6 +39,7 @@ _POST_MODIFY = re.compile(r'\[(\w+)\],')  # [p0], #32: p0 moves on
 _DESTINATION = re.compile(r'^\S+\s+\[?(\w+)')
 _STORE = re.compile(r'^V?ST')
 _CALL = re.compile(r'^(?:JL|JAL|CALL)\b')
+_CALL_TO = re.compile(r'^(?:JL|JAL|CALL)\s+#(\d+)$')  # a call to a fixed address, as a linked listing names it
 _BRANCH = re.compile(r'^(?:BNEZ|BEQZ|BNE|BEQ|BLT|BGE|BLTU|BGEU|JNZ|JZ)\b')  # taken only sometimes
 _JUMP = re.compile(r'^J\s+#')  # an unconditional jump: a loop back-edge without a counter
 _NO_DESTINATION = re.compile(r'^(?:NOP|RET|J)\b')
@@ -155,6 +157,8 @@ class LoopPlan:
     # where the compiler inlined run into its wrapper: the wrapper's loop (`wrapper_loop`), of which `root` is one
     # call; None where run is a function of its own
     inlined: Optional[WrapperLoop] = None
+    # the first PCs of the functions it calls, read in place: the simulator's profile reports each apart
+    callees: FrozenSet[int] = frozenset()
 
     def cycles(self) -> int:
         if self.conditional:
@@ -212,6 +216,21 @@ def _run_function(lines: List[str]) -> Optional[List[str]]:
     if len(begin) != 1 or len(end) != 1:
         raise ScheduleUnavailable(f'the listing holds {len(begin)} kernel run functions, not one.')
     return lines[begin[0] : end[0]]
+
+
+def _functions(lines: List[str]) -> Dict[int, List[str]]:
+    """The listing's functions by the PC of their first bundle: each one's lines, from its label to its end label."""
+    labels = {
+        line.split()[1]: i for i, line in enumerate(lines) if line.startswith('.label ') and len(line.split()) == 2
+    }
+    functions = {}
+    for name, end in labels.items():
+        if name.endswith('__end') and name[: -len('__end')] in labels:
+            body = lines[labels[name[: -len('__end')]] : end]
+            pcs = [int(match[1]) for line in body if (match := _BUNDLE.match(line))]
+            if pcs:
+                functions[pcs[0]] = body
+    return functions
 
 
 def _main(lines: List[str]) -> List[str]:
@@ -301,6 +320,7 @@ def loop_plan(listing: Path, generation: str, checked: Collection[Tuple[str, str
     if code is None:
         code = _main(lines)
         inlined = _wrapper_loop(code)
+    functions, callees = _functions(lines), set()
     root = Loop(depth=0, trips=1)
     frames = [_Frame(root, None)]
     closed: List[_Frame] = []
@@ -316,26 +336,53 @@ def loop_plan(listing: Path, generation: str, checked: Collection[Tuple[str, str
             left = frame.values[location]
             frames[-1].set(location, left if isinstance(left, int) else None)
 
-    for line in code:
-        if line.startswith('.loop_nesting'):
-            depth = int(line.split()[1])
-            while len(frames) - 1 > depth:
-                close()
-            while len(frames) - 1 < depth:
-                loop = Loop(depth=len(frames))
-                frames[-1].loop.items.append(loop)
-                frames.append(_Frame(loop, frames[-1]))
-        elif line.startswith('.begin_of_loop'):
-            frames[-1].loop.hardware, frames[-1].counter = True, 'lc'
-        elif match := _BUNDLE.match(line):
-            pc, instructions = int(match[1]), [instruction.strip() for instruction in match[2].split(';')]
-            frame = frames[-1]
-            frame.loop.add(_tags(instructions, decoder))
-            frame.branches += sum(bool(_BRANCH.match(instruction)) for instruction in instructions)
-            for open_ in frames:
-                open_.span = (pc if open_.span is None else open_.span[0], pc)
-            if problem := _execute(instructions, frame, slots, decoder, store_bytes):
-                problems.append((frame, problem))
+    def walk(code: List[str], base: int, calling: Tuple[int, ...]) -> None:
+        """Read `code`, its loops nested `base` deep: a callee once the call's delay slots ran, nested where the
+        call is (`calling`: the functions being read, outermost first)."""
+        called, delay = None, False
+        for line in code:
+            if line.startswith('.delay_slot'):
+                delay = True
+            elif line.startswith('.loop_nesting'):
+                depth = base + int(line.split()[1])
+                while len(frames) - 1 > depth:
+                    close()
+                while len(frames) - 1 < depth:
+                    loop = Loop(depth=len(frames))
+                    frames[-1].loop.items.append(loop)
+                    frames.append(_Frame(loop, frames[-1]))
+            elif line.startswith('.begin_of_loop'):
+                frames[-1].loop.hardware, frames[-1].counter = True, 'lc'
+            elif match := _BUNDLE.match(line):
+                if called is not None and not delay:
+                    enter(called, calling)
+                    called = None
+                delay = False
+                pc, instructions = int(match[1]), [instruction.strip() for instruction in match[2].split(';')]
+                frame = frames[-1]
+                frame.loop.add(_tags(instructions, decoder))
+                frame.branches += sum(bool(_BRANCH.match(instruction)) for instruction in instructions)
+                for open_ in frames if not calling else ():  # spans in the code read, a callee's PCs apart
+                    open_.span = (pc if open_.span is None else open_.span[0], pc)
+                if problem := _execute(instructions, frame, slots, decoder, store_bytes):
+                    problems.append((frame, problem))
+                for instruction in filter(_CALL.match, instructions):
+                    if not (target := _CALL_TO.match(instruction)) or int(target[1]) not in functions:
+                        raise ScheduleUnavailable(f'run calls out: {instruction!r}.')
+                    called = int(target[1])
+        if called is not None:
+            enter(called, calling)
+
+    def enter(pc: int, calling: Tuple[int, ...]) -> None:
+        if pc in calling:
+            raise ScheduleUnavailable(f'run calls the function at {pc} from within it.')
+        callees.add(pc)
+        depth = len(frames) - 1
+        walk(functions[pc], depth, (*calling, pc))
+        while len(frames) - 1 > depth:
+            close()
+
+    walk(code, 0, ())
     while len(frames) > 1:
         close()
     # what one call runs: run, or the innermost loop spanning the wrapper's (its loops close innermost first)
@@ -354,7 +401,7 @@ def loop_plan(listing: Path, generation: str, checked: Collection[Tuple[str, str
                 raise ScheduleUnavailable(f'the count of a loop at depth {frame.loop.depth} is not one immediate.')
             frame.loop.trips = start if frame.loop.hardware else start + 1
     call.loop.trips = 1
-    return LoopPlan(call.loop, conditional, inlined)
+    return LoopPlan(call.loop, conditional, inlined, frozenset(callees))
 
 
 def _inside(frame: Optional[_Frame], call: _Frame) -> bool:
@@ -386,8 +433,9 @@ def _execute(bundle: List[str], frame: _Frame, slots: Set[int], decoder: Decoder
     for instruction in bundle:
         if re.search(r'\bsp\b', _STACK_ACCESS.sub('', instruction)):
             return f'the stack address escapes into a register at depth {frame.loop.depth}: {instruction!r}.'
-        if _CALL.match(instruction):
-            raise ScheduleUnavailable(f'run calls out: {instruction!r}.')
+        if _CALL.match(instruction):  # its callee read in place (`loop_plan`): it leaves the return address
+            written.append(('lr', None))
+            continue
         if _JUMP.match(instruction):
             return f'a loop at depth {frame.loop.depth} jumps back without a counter.'
         if match := decoder.decrement_branch.match(instruction):

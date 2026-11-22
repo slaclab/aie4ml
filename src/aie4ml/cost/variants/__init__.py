@@ -34,6 +34,9 @@ class CostDescriptor:
     trips: Callable[[Mapping[str, Any]], Tuple[int, ...]]
     # the cascade roles its kernel functions name their own way, by the word naming each (`probe.compiled_kernels`)
     roles: Mapping[str, str] = field(default_factory=dict)
+    # by variant id, a fit to its kernels' profiles of the cycles of one call's compute, (node, config) -> cycles, for a
+    # kernel no count of multiply-accumulates times (`analytic.kernel_cycles`)
+    analytic: Mapping[str, Callable[[Any, Any], int]] = field(default_factory=dict)
 
 
 # Of every op type: every kernel saturates (its template fixes the mode) and sets its rounding mode in a control

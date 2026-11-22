@@ -13,6 +13,9 @@ from .onnx_models import dequantize, graph_input, model, quant, requantize, zero
 
 QKV_FRAC, OUT_FRAC = 4, 5
 BIAS_FRAC = {8: 2, 16: 6}  # the bias's fixed point, by its width
+# Cycles a key block's bias adds to an attention's scores (its tile's transpose and shift into the accumulator), by
+# bias width: AIE-ML profiles at 64 tokens.
+BIAS_BLOCK_CYCLES = {8: 0.5, 16: 3}
 
 
 def _attention_trips(params: Mapping[str, Any]) -> Tuple[int, ...]:
@@ -87,6 +90,33 @@ def _attention_model(name: str, point: Dict[str, Any], length: int, variant) -> 
     return graph, {'attn': directives}, zeros(inputs)
 
 
+def _attention(node, config) -> int:
+    """A chain's slower tile's cycles per call: per query block, fitted to the kernels' AIE-ML profiles at 32 and 64
+    tokens, head dimensions 16 to 64."""
+    tokens, par = int(node.outputs[0].shape[0]), config.parallelism
+    qb, kb, nj = tokens // par.cas_num // 8, tokens // 8, config.columns // 8
+    bias = kb * BIAS_BLOCK_CYCLES[config.bias_bits] if config.bias_bits else 0
+    if par.cas_length == 1:
+        block = 38 * kb + 12.3 * kb * nj + 21 + bias
+    else:  # the probabilities' tile or the values'
+        block = max(48 * kb + 6 * kb * nj - 50 + bias, 14 * kb * nj + 4 * nj + 10)
+    return round(25 + qb * block)
+
+
+def _head(node, config) -> int:
+    """The slower tile's cycles per call of an attention head with its projections: fitted to AIE-ML profiles at 32
+    and 64 tokens, model dimensions 32 and 64."""
+    tokens, par = int(node.outputs[0].shape[0]), config.parallelism
+    qb, kb = tokens // par.cas_num // 8, tokens // 8
+    panels = config.model_dim // 8 * config.columns // 8  # 8x8 tiles of one token block's projection
+    bias = qb * kb * BIAS_BLOCK_CYCLES[config.bias_bits] if config.bias_bits else 0  # on the first tile
+    if par.cas_length == 1:
+        cycles = 3.62 * (2 * kb + qb) * panels + 50.8 * qb * kb + bias
+    else:
+        cycles = 3.62 * (kb + qb) * panels + 37.4 * qb * kb + bias
+    return round(4.5 + cycles)
+
+
 ATTENTION = CostDescriptor(
     # the head variants' own: x's stored columns, O's, and the key blocks a chain's first tile looks up (all of them
     # alone, half in a pair)
@@ -129,4 +159,10 @@ ATTENTION = CostDescriptor(
     ),
     trips=_attention_trips,
     roles={'scores': 'first', 'values': 'last'},  # a pair's tiles: the probabilities', then the values'
+    analytic={
+        'attention.i8.v1': _attention,
+        'attention.bias.i8.v1': _attention,
+        'attention.head.i8.v1': _head,
+        'attention.head.bias.i8.v1': _head,
+    },
 )

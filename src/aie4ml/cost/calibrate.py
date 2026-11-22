@@ -7,12 +7,12 @@ Run where Vitis is installed. Per variant it lowers every discrete choice of its
 (aie4ml.cost.variants) at every shape point and chain length, finding the code groups they reach; per group and chain
 length it samples points far apart among those lowering accepts, inside the region, holding some out; compiles each
 kernel once while what it is compiled from stands (the evidence cache: its source, headers, options and parameter
-template; `Evidence.measured`), several designs to a compile; simulates a few for stalls; adds points where a
-loop class has no fit or its held-out kernels miss the `--gate`. Before any long build it checks the installed
-compiler's listings against the simulator. After the Dense variant it fits the target's boundary, cascade link and
-handoff setups through `estimate` on simulated single kernels, chains and the transport benchmarks
-(aie4ml.cost.transport); after every variant it writes the generation's artifact into the package (`ARTIFACTS`), so
-a run stopped early keeps the variants it finished.
+template; `Evidence.measured`), several designs to a compile; simulates a few for stalls, once while their kernels
+compile to the same schedule (`Evidence.add`); adds points where a loop class has no fit or its held-out kernels miss
+the `--gate`. Before any long build it checks the installed compiler's listings against the simulator. After the Dense
+variant it fits the target's boundary, cascade link and handoff setups through `estimate` on simulated single kernels,
+chains and the transport benchmarks (aie4ml.cost.transport); after every variant it writes the generation's artifact
+into the package (`ARTIFACTS`), so a run stopped early keeps the variants it finished.
 """
 
 from __future__ import annotations
@@ -261,7 +261,8 @@ def _least_listing(job) -> Path:
 class Evidence:
     """Compiled and simulated kernels by measurement key (`KernelSpecialization.key`): what compiling and simulating
     showed, nothing derived from lowering, and what each kernel was compiled from. Kept across runs; saved after every
-    design. A measurement stands while its kernel is compiled from the same (`measured`)."""
+    design. A measurement stands while its kernel is compiled from the same (`measured`); its simulated cycles, while
+    it compiles to the same schedule (`add`)."""
 
     def __init__(self, path: Path):
         self.path = path
@@ -286,11 +287,22 @@ class Evidence:
     def refused(self, design: Dict) -> bool:
         return any('refusal' in (self.measured(kernel) or {}) for kernel in design['kernels'])
 
+    def carries(self, kernels: List[Dict]) -> bool:
+        """Whether a compile-only rebuild may carry some kernel's simulated cycles over (`add`): measured before
+        what it is compiled from changed."""
+        return any(
+            self.measured(kernel) is None and self.kernels.get(kernel['key'], {}).get('cycles') is not None
+            for kernel in kernels
+        )
+
     def add(self, found: Dict[str, Dict]) -> None:
         for key, kernel in found.items():
             known = self.kernels.get(key, {})
-            if known.get('cycles') is not None and kernel['cycles'] is None and _same_build(known, kernel):
-                continue  # never forget a measurement for a compile-only rebuild of the same kernel
+            if known.get('cycles') is not None and kernel['cycles'] is None:
+                if _same_build(known, kernel):
+                    continue  # never forget a measurement for a compile-only rebuild of the same kernel
+                if _same_schedule(known, kernel):  # changed sources, compiled to the same: the same cycles
+                    kernel = {**kernel, 'cycles': known['cycles']}
             self.kernels[key] = kernel
         self.path.parent.mkdir(parents=True, exist_ok=True)
         part = self.path.with_suffix('.partial')
@@ -301,6 +313,14 @@ class Evidence:
 def _same_build(one: Dict, other: Dict) -> bool:
     """Whether two measurements are of a kernel compiled from the same."""
     return all(one.get(name) == other.get(name) for name in ('source', 'fingerprint'))
+
+
+def _same_schedule(one: Dict, other: Dict) -> bool:
+    """Whether two measurements are of kernels compiled to the same schedule: loops, trips and tagged bundles in
+    program order (`listing.Loop.record`), and the bundles around them."""
+    if one.get('plan') is None:
+        return False
+    return all(one.get(name) == other.get(name) for name in ('plan', 'static', 'wrapper'))
 
 
 class Plan:
@@ -658,19 +678,20 @@ def _build(
 ) -> set:
     """Build each design whose kernels the evidence lacks -- compile-only, or simulated -- and add what it showed;
     with `projects`, also each simulated design whose measurement cannot be read, the only test of a transport
-    benchmark, whose kernels no survey lists. Compile-only designs are built `BATCH` to a compile first, and alone
-    where a batch did not give their kernels: one of them failed, or they lowered otherwise together. Returns the
-    designs that failed, ever."""
-    todo = {}
+    benchmark, whose kernels no survey lists. Compile-only designs, and simulated ones whose kernels may carry their
+    cycles over (`Evidence.carries`), are built `BATCH` to a compile first, and alone where a batch did not give
+    what they need: one of them failed, or they lowered otherwise together. Returns the designs that failed, ever."""
+    todo, gone = {}, set()
     out = evidence.path.parent / 'designs'
     for design in designs:
         simulated = simulate or design.get('simulate', False)
         known = evidence.has(design['kernels'], simulated)
-        gone = projects and not evidence.refused(design) and _measured(out / design['name']) is None
-        if known and not gone:
+        if projects and not evidence.refused(design) and _measured(out / design['name']) is None:
+            gone.add(design['name'])
+        if known and design['name'] not in gone:
             continue
         todo[design['name']] = (design, simulated)
-    compiled = [d for d, simulated in todo.values() if not simulated]
+    compiled = [d for d, simulated in todo.values() if not simulated or evidence.carries(d['kernels'])]
     batches = [compiled[i : i + BATCH] for i in range(0, len(compiled), BATCH)] if len(compiled) > 1 else []
     with ProcessPoolExecutor(max_workers=plan.jobs) as pool:
         futures = {pool.submit(_measure, _batch(plan, batch, threads, checked), out): batch for batch in batches}
@@ -681,7 +702,7 @@ def _build(
                 found = {}
             evidence.add(found)
             print(f'  [batch {done}/{len(futures)}] {len(futures[future])} designs: {len(found)} kernels', flush=True)
-    alone = [(d, simulated) for d, simulated in todo.values() if simulated or not evidence.has(d['kernels'], False)]
+    alone = [(d, s) for d, s in todo.values() if d['name'] in gone or not evidence.has(d['kernels'], s)]
     failed = set()
     with ProcessPoolExecutor(max_workers=plan.jobs) as pool:
         futures = {

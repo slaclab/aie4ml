@@ -74,6 +74,53 @@ def test_a_design_vitis_fails_to_build_is_refused_once_and_calibration_goes_on(t
     assert plan.designs() == []
 
 
+def _rebuilt(job, out):
+    """A build from changed sources: out/kernels.json's kernels, by design, compiled to the schedules it gives them;
+    a simulated one marks its design and measures them anew."""
+    name, simulate = job[0], job[4]
+    designs = json.loads((out / 'kernels.json').read_text())
+    if simulate:
+        (out / f'simulated_{name}').touch()
+    found = designs[name] if simulate else {key: k for kernels in designs.values() for key, k in kernels.items()}
+    return {key: {**kernel, 'cycles': 12.0 if simulate else None} for key, kernel in found.items()}
+
+
+def test_a_kernel_compiled_to_the_same_schedule_keeps_its_simulated_cycles(tmp_path, monkeypatch):
+    """Sources changed since two kernels were simulated: compiled again, the one whose schedule held keeps its cycles;
+    only the one whose schedule changed is simulated again."""
+    from aie4ml.cost import calibrate
+
+    space = dataclasses.replace(
+        DESCRIPTORS['dense'].space,
+        choices={'act_bits': (8,), 'weight_bits': (8,), 'out_bits': (8,), 'bias': (True,), 'relu': (True,)},
+        shape={'rows': (4,), 'k': (48, 96), 'n': (32,)},
+        lengths=(1,),
+    )
+    variant = next(v for v in get_op_impl_registry().candidates('dense') if v.variant_id == 'dense.b.r.v1')
+    plan = Plan(space, variant, 'xcvc1902-vsva2197-2mp-e-s', 'C', {}, tmp_path / 'designs', jobs=1)
+    plan.survey({})
+    (group,) = plan.choices
+    plan.extend(group, 1, fit=2, validate=0, least=False)
+    held, changed = plan.designs()
+    schedule = {'plan': {'hardware': False, 'trips': 1, 'items': [3]}, 'static': 3, 'wrapper': 0}
+    evidence = calibrate.Evidence(tmp_path / 'evidence.json')
+    now = {}
+    for design in (held, changed):
+        now[design['name']] = {}
+        for kernel in design['kernels']:
+            source, fingerprint = next(iter(calibrate._fingerprints(kernel['kernel'], kernel['template']).items()))
+            evidence.kernels[kernel['key']] = {'source': source, 'fingerprint': 'before', **schedule, 'cycles': 9.0}
+            compiled = schedule if design is held else {**schedule, 'static': 4}
+            now[design['name']][kernel['key']] = {'source': source, 'fingerprint': fingerprint, **compiled}
+    (tmp_path / 'designs').mkdir(exist_ok=True)
+    (tmp_path / 'designs' / 'kernels.json').write_text(json.dumps(now))
+    monkeypatch.setattr(calibrate, '_measure', _rebuilt)
+    assert calibrate._build(plan, plan.designs(), evidence, 1, True, CHECKED) == set()
+    assert [p.name for p in (tmp_path / 'designs').glob('simulated_*')] == [f"simulated_{changed['name']}"]
+    cycles = {design['name']: {evidence.measured(k)['cycles'] for k in design['kernels']} for design in (held, changed)}
+    assert cycles == {held['name']: {9.0}, changed['name']: {12.0}}
+
+
 def test_the_gate_samples_the_loop_classes_a_fit_misses_and_ignores_kernels_it_cannot_count():
     """A validation kernel its class fit estimates exactly passes; one it misses by more than the gate marks its class
     to sample and to leave out; a kernel the listing reader cannot count (static None) is no evidence either way."""

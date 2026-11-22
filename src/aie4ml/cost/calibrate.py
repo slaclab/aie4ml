@@ -47,7 +47,7 @@ from .costs import ARTIFACTS
 from .estimate import estimate
 from .listing import CHECKED, ScheduleUnavailable, compiler_version, loop_plan, wrapper_bundles
 from .probe import compiled_kernels, run_profile
-from .proxy import KernelProxy, _terms, _within, class_key, fitted, loop_class
+from .proxy import KernelProxy, class_key, loop_class, static
 from .proxy import _model as _model_key
 from .specialization import compiled_from, installed_compiler, kernel_specialization, source_fingerprints
 from .variants import DESCRIPTORS
@@ -510,8 +510,8 @@ def _fingerprints(kernel: str, template: str) -> Dict[str, str]:
 
 def _gate(records: List[Dict], plan: 'Plan', gate: float):
     """A fit on the non-validation kernels, and what it lacks: per group and chain length, the loop classes (role,
-    class) to sample -- a class whose validation kernel its fit misses by more than `gate` or cannot estimate, and a
-    class lowering reaches on the lattice beyond its fit's range -- or None where no class of a role has a fit yet; the
+    class) to sample -- a class whose validation kernel the fit misses by more than `gate` or cannot estimate, and a
+    class lowering reaches on the lattice that no calibrated kernel is of -- or None where a role has no fit yet; the
     classes (`class_key`) a validation kernel finds over the gate. A kernel the listing reader cannot count (a call or
     a branch on data in run) is no evidence either way, and a class of none but such kernels is sampled no more."""
     fit = _stalled([r for r in records if r['use'] != 'validate'])
@@ -531,18 +531,18 @@ def _gate(records: List[Dict], plan: 'Plan', gate: float):
                 if record is None or record['static'] is None:
                     continue
                 where = _where(proxy, record)
-                held = fitted(proxy.models, record)
-                if held is None or not _within(held, record):
+                held = static(proxy.models, record)
+                if held is None:
                     sample[group, length].add(where)
                     continue
-                if abs(float(np.dot(held['coefficients'], _terms(record['features']))) / record['static'] - 1) > gate:
+                if abs(held / record['static'] - 1) > gate:
                     sample[group, length].add(where)
                     missed.add(class_key(_model_key(record['variant'], record['role'], group), where[1]))
-        for design in plan.surveyed.get((group, length), []):  # classes lowering reaches beyond their fit
+        for design in plan.surveyed.get((group, length), []):  # classes lowering reaches that none calibrated
             for kernel in design['kernels']:
                 where = _where(proxy, {**kernel, 'group': group})
-                held = fitted(proxy.models, kernel)
-                if where is None or (held is not None and _within(held, kernel)):
+                model = proxy.models.get(_model_key(kernel['variant'], kernel['role'], group))
+                if where is None or where[1] in model['classes']:
                     continue
                 if counted[where] or uncounted[where] < 2:  # else no kernel of it compiled so far reads as a count
                     sample[group, length].add(where)

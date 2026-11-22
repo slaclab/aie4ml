@@ -1,19 +1,21 @@
-"""A compile-free estimate of a kernel's cycles per call: per code group, cascade role and loop class, a linear fit
-over every product of a subset of the kernel's shape features, on compiled kernels' static issue cycles, plus the
-group's stall share from simulated single kernels and the class's wrapper cycles. Each estimate carries the empirical
-range of held-out calibration kernels -- evidence, not a bound -- and anything outside the calibrated region, range,
-groups, classes or target is refused with its reason. So is a kernel no longer compiled from what its group's kernels
-were: the source file the compiler built them from, with its headers, options and parameter template
-(aie4ml.cost.specialization). A kernel parameter added since keeps the calibration where it
-holds its declared default, which the kernels calibrated before it ran as.
+"""A compile-free estimate of a kernel's cycles per call: per code group and cascade role, the schedule the compiler
+gives the kernel's loop trips, and that schedule's issue cycles counted as the listing reader counts them; plus the
+group's stall share from simulated single kernels and the schedule's wrapper cycles. Each estimate carries the
+empirical range of held-out calibration kernels -- evidence, not a bound -- and anything below the calibrated region,
+or outside the calibrated groups or target, is refused with its reason. So is a kernel no longer compiled from what its
+group's kernels were: the source file the compiler built them from, with its headers, options and parameter template
+(aie4ml.cost.specialization). A kernel parameter added since keeps the calibration where it holds its declared
+default, which the kernels calibrated before it ran as.
 
-A loop class is the kernel's loop trip counts (`CostDescriptor.trips`), each below its loop's threshold as itself and
-at or above it as the threshold and whether it is a power of two: the compiler drops a loop of one trip and schedules
-one of few trips apart, so the loop structure changes there, and it addresses power-of-two strides by shifts, so the
-loop bodies do; the issue cycles are a polynomial of the features only within one class. Each group and role learns
-its thresholds from its compiled kernels' loop plans (`_thresholds`). Whether the compiler inlines run into its
-wrapper follows from that code too, so from the class: an inlined class counts the wrapper's bundles with run's
-(`listing.loop_plan`) and adds no wrapper cycles apart.
+The compiler's schedule of a kernel -- its loop structure, the loops of one trip it drops, whether it inlines run into
+its wrapper -- is a decision of its loop trips (`CostDescriptor.trips`), learned from the compiled kernels' loop plans:
+a loop class (`loop_class`) is each trip below its loop's threshold as itself and from there on the threshold, and
+whether it is a power of two; each group and role learns its thresholds so that every class holds one loop structure
+(`_thresholds`). A kernel takes its class's schedule, or, of a class no kernel was calibrated in, the schedule of the
+nearest calibrated kernel. A schedule is a template of the plan: every loop's trips and every body's bundles the
+simplest exact affine function of the trips (`_template`), so a schedule's kernels share its cycles at any trips; a
+schedule of fewer kernels than that takes the group's fallback fit over the trips (`_fallback_terms`). An inlined
+schedule counts the wrapper's bundles with run's (`listing.loop_plan`) and adds no wrapper cycles apart.
 
 A kernel's cost reads only its own features, trips and role; its chains' length and number are the graph's. For
 chains, `cascade_timeline` spreads the cycles over blocks of partial results, words read before each block and written
@@ -26,7 +28,7 @@ import hashlib
 import itertools
 import json
 import math
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -39,9 +41,10 @@ from .chain import Timeline, timeline
 from .listing import Loop, LoopPlan
 from .specialization import source_fingerprints
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 FOLDS = 5
 QUANTILES = (0.05, 0.95)
+MIN_KERNELS = 4  # a schedule's kernels its template needs; a rarer schedule's kernels take the group's fallback
 
 
 @dataclass(frozen=True)
@@ -67,8 +70,9 @@ class KernelProxy:
     regions: Dict[str, Dict[str, int]]  # variant id -> the least value of each feature it was calibrated from
     blocks: Dict[str, int]  # variant id -> cascade words of one block of partial results
     stalls: Dict[str, List[float]]  # 'variant group' -> lowest, median and highest stall share simulated
-    # 'variant role group' -> what its kernels were compiled from (`_compiled`), its loops' thresholds, and per loop
-    # class (`loop_class`) its coefficients, cascade words, wrapper, kernels and features' ranges
+    # 'variant role group' -> what its kernels were compiled from (`_compiled`), its loops' thresholds, each loop
+    # class's schedule, the calibrated trips and their schedules, the schedules (`_fit`), the fallback fit and the
+    # cascade words' fit over the features
     models: Dict[str, Dict]
     residuals: Dict[str, List[float]]  # variant id -> relative error quantiles of left-out kernels
     link_latency: int  # cycles from a cascade word's write to its earliest unstalled read (aie4ml.cost.chain.Link)
@@ -77,7 +81,7 @@ class KernelProxy:
     def cost(self, spec, role: str) -> KernelCost:
         """The cost of the `role` kernel of `spec` (`specialization.KernelSpecialization`)."""
         variant, features, trips = spec.variant_id, spec.features, spec.trips
-        refusal, model, fit = None, None, None
+        refusal, model, issue = None, None, None
         if variant not in self.params:
             refusal = f'{variant} has no cost model for {self.generation} and compiler {self.compiler}.'
         else:
@@ -88,38 +92,32 @@ class KernelProxy:
         if refusal is None:
             refusal = _recompiled(spec, model)
         if refusal is None:
-            fit = model['classes'].get(loop_class(trips, model['thresholds']))
-            if fit is None:
-                refusal = f'no cost model for loop trips {tuple(trips)} of {role} kernels of {variant}.'
-        if refusal is None:
             below = [
                 f'{n}={features[n]} < {least}' for n, least in self.regions[variant].items() if features[n] < least
             ]
-            outside = [
-                f'{n}={features[n]} outside {low}..{high}'
-                for n, (low, high) in fit['ranges'].items()
-                if not low <= features[n] <= high
-            ]
             if below:
                 refusal = f'below the calibrated region ({", ".join(below)}).'
-            elif outside:
-                refusal = f'beyond the calibrated range ({", ".join(outside)}).'
+        if refusal is None:
+            issue, why = _issue(model, trips)
+            if issue is None:
+                refusal = f'no cost model for loop trips {tuple(trips)} of {role} kernels of {variant}: {why}.'
+        if refusal is None and role != 'single' and model['words'] is None:
+            refusal = f'{role} kernels of {variant}: their cascade words are no product of their features.'
         if refusal is not None:
             return KernelCost(None, None, None, None, None, '', refusal)
-        terms = _terms(features)
-        issue = float(np.dot(fit['coefficients'], terms))
+        schedule = model['schedules'][_schedule(model, trips)]
         least, stall, most = self.stalls[_group(variant, group)]
         low, high = self.residuals[variant]
         cascade = None
         if role != 'single':
-            words = round(float(np.dot(fit['words'], terms)))
+            words = round(float(np.dot(model['words'], _terms(features))))
             cascade = (words // self.blocks[variant], self.blocks[variant])
-        evidence = f'cost model of {fit["kernels"]} {role} kernels, {self.generation}, compiler {self.compiler}'
+        evidence = f'cost model of {schedule["kernels"]} {role} kernels, {self.generation}, compiler {self.compiler}'
         return KernelCost(
             issue * (1 + stall),
             issue * (1 + low) * (1 + least),
             issue * (1 + high) * (1 + most),
-            fit['wrapper'],
+            schedule['wrapper'],
             cascade,
             evidence,
         )
@@ -134,7 +132,7 @@ class KernelProxy:
         exclude: Collection[str] = (),
     ) -> 'KernelProxy':
         """Fit from calibration records (one per compiled kernel), each variant's region and the target's fitted link
-        latency and handoff setups; no model for the `exclude` keys (`class_key`)."""
+        latency and handoff setups; no estimate in the `exclude` loop classes (`class_key`)."""
         records = [r for r in records if r['group'] is not None and r['static'] is not None]
         targets = {(r['part'], r['generation'], r['compiler']) for r in records}
         if len(targets) != 1:
@@ -168,9 +166,8 @@ class KernelProxy:
             members[_model(r['variant'], r['role'], r['group'])].append(r)
         models = {}
         for key, model in _fit(inside).items():
-            classes = {c: fit for c, fit in model['classes'].items() if f'{key} {c}' not in exclude}
-            if classes:
-                models[key] = {**_compiled(members[key]), **model, 'classes': classes}
+            excluded = sorted(c for c in model['classes'] if class_key(key, c) in exclude)
+            models[key] = {**_compiled(members[key]), **model, 'excluded': excluded}
         for key in models:
             variant, _, group = key.split(' ', 2)
             if _group(variant, group) not in stalls:
@@ -181,12 +178,13 @@ class KernelProxy:
             for fold in range(FOLDS):
                 train = _fit([r for r in inside if r['variant'] == variant and _fold(r) != fold])
                 for r in inside:
-                    held = fitted(train, r)
-                    if r['variant'] == variant and _fold(r) == fold and held is not None and _within(held, r):
-                        errors.append(float(np.dot(held['coefficients'], _terms(r['features']))) / r['static'] - 1)
+                    if r['variant'] == variant and _fold(r) == fold:
+                        held = static(train, r)
+                        if held is not None:
+                            errors.append(held / r['static'] - 1)
             if errors:
                 residuals[variant] = [float(np.quantile(errors, q)) for q in QUANTILES]
-        # a variant no held-out kernel ranges the error of has no estimate: too few kernels in its region, or classes
+        # a variant no held-out kernel ranges the error of has no estimate: too few kernels in its region
         unvalidated = set(params) - set(residuals)
         models = {key: model for key, model in models.items() if key.split(' ', 1)[0] not in unvalidated}
         params = {variant: found for variant, found in params.items() if variant not in unvalidated}
@@ -296,17 +294,48 @@ def class_key(model: str, loop: str) -> str:
     return f'{model} {loop}'
 
 
-def fitted(models: Mapping[str, Mapping], record: Mapping) -> Optional[Mapping]:
-    """The fit of `models` a kernel's group, role and loop class take; None where there is none."""
+def static(models: Mapping[str, Mapping], record: Mapping) -> Optional[float]:
+    """The issue cycles `models` estimate for a kernel of its group, role and trips; None where they have none."""
     model = models.get(_model(record['variant'], record['role'], record['group']))
-    return None if model is None else model['classes'].get(loop_class(record['trips'], model['thresholds']))
+    return None if model is None else _issue(model, record['trips'])[0]
+
+
+def _issue(model: Mapping, trips: Sequence[int]) -> Tuple[Optional[float], str]:
+    """A kernel's issue cycles from its schedule's template, or the group's fallback fit; None, and why, where its
+    loop class was left out at calibration or its schedule has neither."""
+    if loop_class(trips, model['thresholds']) in model.get('excluded', ()):
+        return None, 'its loop class missed the calibration gate'
+    schedule = model['schedules'][_schedule(model, trips)]
+    if schedule['positions'] is not None:
+        values = np.rint(np.asarray(schedule['positions']) @ np.asarray(_basis(trips))).astype(int)
+        return float(_rebuild(schedule['skeleton'], [int(v) for v in values])), ''
+    if model['fallback'] is not None:
+        return float(np.dot(model['fallback'], _fallback_terms(trips))), ''
+    return None, f'its schedule took {schedule["kernels"]} calibration kernels, too few to fit'
+
+
+def _schedule(model: Mapping, trips: Sequence[int]) -> int:
+    """The schedule of the kernel's loop class; of a class no kernel was calibrated in, the nearest calibrated
+    kernel's of the loops it drops (`_near`)."""
+    known = model['classes'].get(loop_class(trips, model['thresholds']))
+    if known is not None:
+        return known
+    ones, at = [t == 1 for t in trips], _near(trips)
+    seen = [(trips_, schedule) for *trips_, schedule in model['seen']]
+    alike = [(t, s) for t, s in seen if [x == 1 for x in t] == ones] or seen
+    return min(alike, key=lambda found: (float(np.linalg.norm(_near(found[0]) - at)), found[1]))[1]
+
+
+def _near(trips: Sequence[int]) -> np.ndarray:
+    """Trips as the nearest calibrated kernel is found by: their scale, and the counts the compiler schedules apart."""
+    return np.array([f for t in trips for f in (math.log2(t), 4 * (t == 1), 4 * (t == 2), 4 * (t == 3), 2 * (t % 2))])
 
 
 def _fit(records: Sequence[Mapping]) -> Dict[str, Dict]:
-    """Per variant, role and group, its loops' thresholds (`_thresholds`) and per loop class least-squares
-    coefficients of the feature terms for issue cycles and cascade words; a class only where its kernels determine
-    every term of the features varying in it, and its cascade words fit exactly. A group and role whose loop
-    structure the trips do not tell has no model."""
+    """Per variant, role and group: its loops' thresholds (`_thresholds`), each class's schedule (the most of its
+    kernels'), the calibrated trips and their schedules, the schedules -- the loop structure and the loops of one trip,
+    each with its template where it took `MIN_KERNELS` kernels (`_template`) and its wrapper cycles -- the fallback fit
+    and the cascade words' fit. A group and role whose loop structure the trips do not tell has no model."""
     groups = defaultdict(list)
     for r in records:
         groups[_model(r['variant'], r['role'], r['group'])].append(r)
@@ -315,43 +344,127 @@ def _fit(records: Sequence[Mapping]) -> Dict[str, Dict]:
         thresholds = _thresholds(members)
         if thresholds is None:
             continue
-        classes = defaultdict(list)
+        by = defaultdict(list)
         for r in members:
-            classes[loop_class(r['trips'], thresholds)].append(r)
-        for c, ms in classes.items():
-            wrappers = sorted({r['wrapper'] for r in ms})
+            by[_schedule_of(r)].append(r)
+        names = sorted(by)
+        schedules = []
+        for name in names:
+            wrappers = sorted({r['wrapper'] for r in by[name]})
             if len(wrappers) != 1:
-                raise ValueError(f'{key} {c}: wrapper cycles vary within one loop class: {wrappers}.')
-        fits = {c: fit for c, fit in ((c, _class_fit(ms)) for c, ms in classes.items()) if fit is not None}
-        if fits:
-            models[key] = {'thresholds': list(thresholds), 'classes': fits}
+                raise ValueError(f'{key} {name}: wrapper cycles vary within one schedule: {wrappers}.')
+            schedules.append(
+                {
+                    'schedule': name,
+                    'skeleton': _skeleton(by[name][0]['plan']),
+                    'positions': _template(by[name]),
+                    'wrapper': wrappers[0],
+                    'kernels': len(by[name]),
+                }
+            )
+        index = {name: i for i, name in enumerate(names)}
+        classes = defaultdict(Counter)
+        for r in members:
+            classes[loop_class(r['trips'], thresholds)][index[_schedule_of(r)]] += 1
+        models[key] = {
+            'thresholds': list(thresholds),
+            'classes': {c: found.most_common(1)[0][0] for c, found in classes.items()},
+            'seen': [list(s) for s in sorted({(*r['trips'], index[_schedule_of(r)]) for r in members})],
+            'schedules': schedules,
+            'fallback': _fallback(members),
+            'words': _words(members),
+        }
     return models
 
 
-def _class_fit(members: Sequence[Mapping]) -> Optional[Dict]:
-    """The least-squares fit of one loop class, or None unless its kernels determine every term of the features
-    varying in it. A feature constant over the class adds no term the others do not span, and the range keeps every
-    query at that constant, where the fit is unique. Within one loop structure the issue cycles are that polynomial,
-    so as many kernels as terms suffice; held-out kernels check it."""
+def _schedule_of(record: Mapping) -> str:
+    """A compiled kernel's schedule: its loop structure (`_structure`) and which of its loops run one trip."""
+    return json.dumps([_structure(record['plan']), [t == 1 for t in record['trips']]])
+
+
+def _basis(trips: Sequence[int]) -> List[float]:
+    """What a plan's trips and bundles are affine in: 1, each loop's trips, and their halves, a loop the compiler
+    unrolled by two running half the trips."""
+    return [1.0, *(float(t) for t in trips), *(float(t // 2) for t in trips)]
+
+
+def _positions(plan: Mapping) -> List[int]:
+    """A plan in pre-order: the root's own bundles, then per loop its trips and own bundles."""
+    out = []
+
+    def walk(loop: Loop) -> None:
+        out.append(loop.bundles())
+        for child in loop.children:
+            out.append(child.trips)
+            walk(child)
+
+    walk(Loop.from_record(plan))
+    return out
+
+
+def _skeleton(plan: Mapping) -> Dict:
+    """A plan's loop nesting and kinds, without trips or bundles."""
+    return {'hardware': plan['hardware'], 'loops': [_skeleton(i) for i in plan['items'] if isinstance(i, dict)]}
+
+
+def _rebuild(skeleton: Mapping, values: Sequence[int]) -> int:
+    """The issue cycles of the plan `skeleton` holds at `values` (`_positions`)."""
+    it = iter(values)
+
+    def build(node: Mapping, depth: int, trips: int) -> Loop:
+        loop = Loop(depth, node['hardware'], trips, [next(it)])
+        for child in node['loops']:
+            loop.items.append(build(child, depth + 1, max(0, next(it))))
+        return loop
+
+    return build(skeleton, 0, 1).cycles()
+
+
+def _template(members: Sequence[Mapping]) -> Optional[List[List[float]]]:
+    """Each plan position of a schedule's kernels as the fewest basis terms (`_basis`) that fit it exactly: a
+    constant, else affine in one term, else in two; else the least-squares fit of all. None for fewer than
+    `MIN_KERNELS` kernels."""
+    if len(members) < MIN_KERNELS:
+        return None
+    a = np.array([_basis(r['trips']) for r in members])
+    y = np.array([_positions(r['plan']) for r in members], float)
+    width = a.shape[1]
+    candidates = [()] + [(c,) for c in range(1, width)] + list(itertools.combinations(range(1, width), 2))
+    rows = []
+    for column in y.T:
+        for extra in candidates:
+            cols = [0, *extra]
+            fit = np.linalg.lstsq(a[:, cols], column, rcond=None)[0]
+            if np.abs(a[:, cols] @ fit - column).max() < 0.5:
+                break
+        else:
+            cols, fit = list(range(width)), np.linalg.lstsq(a, column, rcond=None)[0]
+        row = np.zeros(width)
+        row[cols] = fit
+        rows.append([round(float(v), 6) for v in row])
+    return rows
+
+
+def _fallback_terms(trips: Sequence[int]) -> List[float]:
+    """The fallback fit's terms: every product of per loop 1, its trips, and whether they are one, two, three, odd."""
+    per_loop = [(1, t, t == 1, t == 2, t == 3, t % 2) for t in trips]
+    return [float(np.prod(c)) for c in itertools.product(*per_loop)]
+
+
+def _fallback(members: Sequence[Mapping]) -> Optional[List[float]]:
+    """A group and role's least-squares fit of issue cycles over `_fallback_terms`, for its rare schedules."""
+    a = np.array([_fallback_terms(r['trips']) for r in members])
+    fit = np.linalg.lstsq(a, np.array([r['static'] for r in members], float), rcond=None)[0]
+    return [round(float(v), 9) for v in fit]
+
+
+def _words(members: Sequence[Mapping]) -> Optional[List[float]]:
+    """The cascade words a group and role's kernels move per call as a polynomial of their features (`_terms`);
+    None where they are no such product."""
     matrix = np.array([_terms(r['features']) for r in members], dtype=float)
-    varying = sum(len({r['features'][n] for r in members}) > 1 for n in members[0]['features'])
-    if len(members) < 2**varying or np.linalg.matrix_rank(matrix) < 2**varying:
-        return None
-    coefficients = np.linalg.lstsq(matrix, np.array([r['static'] for r in members], float), rcond=None)[0]
     moved = np.array([r['words'] for r in members], float)
-    words = np.linalg.lstsq(matrix, moved, rcond=None)[0]
-    if np.abs(matrix @ words - moved).max() > 1e-6:  # the cascade words are no product of its features here
-        return None
-    return {
-        'coefficients': coefficients.tolist(),
-        'words': words.tolist(),
-        'wrapper': members[0]['wrapper'],
-        'kernels': len(members),
-        'ranges': {
-            n: [min(r['features'][n] for r in members), max(r['features'][n] for r in members)]
-            for n in members[0]['features']
-        },
-    }
+    fit = np.linalg.lstsq(matrix, moved, rcond=None)[0]
+    return [float(v) for v in fit] if np.abs(matrix @ fit - moved).max() < 1e-6 else None
 
 
 def _thresholds(members: Sequence[Mapping]) -> Optional[Tuple[int, ...]]:
@@ -393,11 +506,6 @@ def _structure(plan: Optional[Mapping]) -> str:
         return ''
     inner = ''.join(_structure(item) for item in plan['items'] if isinstance(item, dict))
     return f'{"I" if plan.get("inlined") else ""}{"H" if plan["hardware"] else "S"}({inner})'
-
-
-def _within(fit: Mapping, record: Mapping) -> bool:
-    """Whether a kernel lies in a class fit's calibrated range, where the fit is asked at all."""
-    return all(low <= record['features'][n] <= high for n, (low, high) in fit['ranges'].items())
 
 
 def _terms(features: Mapping[str, int]) -> List[float]:

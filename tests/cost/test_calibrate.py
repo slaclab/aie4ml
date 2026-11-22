@@ -122,11 +122,12 @@ def test_a_kernel_compiled_to_the_same_schedule_keeps_its_simulated_cycles(tmp_p
 
 
 def test_the_gate_samples_the_loop_classes_a_fit_misses_and_ignores_kernels_it_cannot_count():
-    """A validation kernel its class fit estimates exactly passes; one it misses by more than the gate marks its class
+    """A validation kernel the fit estimates exactly passes; one it misses by more than the gate marks its loop class
     to sample and to leave out; a kernel the listing reader cannot count (static None) is no evidence either way."""
     from types import SimpleNamespace
 
     from aie4ml.cost import calibrate
+    from aie4ml.cost.proxy import loop_class
     from cost.test_proxy import GROUP, _calibration, _record
 
     fit = [{**r, 'key': f'fit{i}', 'use': 'fit'} for i, r in enumerate(_calibration())]
@@ -144,7 +145,7 @@ def test_the_gate_samples_the_loop_classes_a_fit_misses_and_ignores_kernels_it_c
         surveyed={},
         picked={(GROUP, 1): designs('d', exact, uncounted), (GROUP, 3): designs('e', off)},
     )
-    sample, missed, _ = calibrate._gate(fit + [exact, off, uncounted], plan, 0.1)
-    loop = '["1+p2", "1+p2", "1+p2"]'  # the one class of the grid's loop trips
+    sample, missed, proxy = calibrate._gate(fit + [exact, off, uncounted], plan, 0.1)
+    loop = loop_class(off['trips'], proxy.models[f'dense.b.r.v1 single {GROUP}']['thresholds'])
     assert sample == {(GROUP, 3): {('single', loop)}}
     assert missed == {f'dense.b.r.v1 single {GROUP} {loop}'}

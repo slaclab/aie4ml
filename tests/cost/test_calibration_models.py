@@ -40,6 +40,8 @@ CASES = [
         marks=pytest.mark.xfail(strict=True, reason='its integer exp sums each row 5-13% short of 256: a known bias'),
     ),
     ('add.v1', {'relu': True, 'rows': 64, 'cols': 64}, 1),
+    ('layer_norm.i8.tiled.v1', {'microtile': (4, 8), 'rows': 32, 'cols': 64}, 1),
+    ('layer_norm.i8.v1', {'microtile': (8, 8), 'rows': 16, 'cols': 128}, 1),
     ('attention.head.bias.i8.v1', {'bias': 8, 'logits': 32, **HEAD, 'queries': 16, 'tokens': 64}, 2),
     ('attention.head.i8.v1', {'bias': 0, 'logits': 8, **HEAD, 'queries': 32, 'tokens': 32, 'model_dim': 32}, 1),
 ]
@@ -97,7 +99,8 @@ def _reference(variant, point, model, feeds):
     options = ort.SessionOptions()
     options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
     (want,) = ort.InferenceSession(model.SerializeToString(), options).run(None, feeds)
-    tolerance = 2 if variant.op_type == 'attention' else 0  # its exp and reciprocal tables: a code or two off
+    # attention's exp and reciprocal tables: a code or two off; LayerNorm's fixed-point 1/sigma: a code
+    tolerance = {'attention': 2, 'layer_norm': 1}.get(variant.op_type, 0)
     return np.rint(np.asarray(want, np.float64) * 2.0 ** _output_frac(model)).astype(np.int64), tolerance
 
 

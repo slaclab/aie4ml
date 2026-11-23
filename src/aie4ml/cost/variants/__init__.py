@@ -56,6 +56,7 @@ def sizes(least: int, most: int) -> Tuple[int, ...]:
 from .add import ADD  # noqa: E402
 from .attention import ATTENTION  # noqa: E402
 from .dense import DENSE  # noqa: E402
+from .layernorm import LAYERNORM  # noqa: E402
 from .matmul import MATMUL  # noqa: E402
 from .softmax import SOFTMAX  # noqa: E402
 
@@ -65,4 +66,5 @@ DESCRIPTORS: Dict[str, CostDescriptor] = {
     'softmax': SOFTMAX,
     'add': ADD,
     'attention': ATTENTION,
+    'layer_norm': LAYERNORM,
 }

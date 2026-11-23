@@ -193,6 +193,29 @@ def test_a_schedule_of_too_few_kernels_takes_the_groups_fallback_fit():
     assert proxy.cost(_spec(2, 6, 10), 'single').cycles == pytest.approx(_cycles(2, 6, 10) * 1.1)
 
 
+def test_a_schedule_whose_loop_peels_by_its_body_takes_a_fit_of_its_issue_cycles():
+    """The compiler pipelines the column loop, its k steps unrolled, peeling two columns into the row where the body
+    is short: no template holds the loop's trips, but the issue cycles stay the trips' product, which the schedule's
+    direct fit holds, at trips no kernel was calibrated at too."""
+
+    def kernel(Z, J, Kt):
+        peeled, body = 2 if Kt < 8 else 0, 7 + 3 * Kt
+        column = {'hardware': True, 'trips': J - peeled, 'items': [body]}
+        plan = {
+            'hardware': False,
+            'trips': 1,
+            'items': [10, {'hardware': False, 'trips': Z, 'items': [5 + peeled * body, column]}],
+        }
+        return {**_record(Z, J, Kt), 'plan': plan}
+
+    records = [kernel(Z, J, Kt) for Z in (2, 3) for J in range(4, 10) for Kt in range(4, 13, 2)]
+    proxy = _proxy(records + _calibration()[-3:])
+    (schedule,) = [s for s in proxy.models[MODEL]['schedules'] if s['kernels'] == len(records)]
+    assert schedule['direct'] is not None
+    for Z, J, Kt in ((2, 5, 6), (3, 7, 9)):
+        assert proxy.cost(_spec(Z, J, Kt), 'single').cycles == pytest.approx(_cycles(Z, J, Kt) * 1.1)
+
+
 def test_a_kernel_costs_the_same_in_any_chain_and_calibration_fails_if_it_did_not():
     records = _calibration(roles=('single', 'first'))
     first = next(r for r in records if r['role'] == 'first')

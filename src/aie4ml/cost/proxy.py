@@ -15,7 +15,10 @@ whether it is a power of two; each group and role learns its thresholds so that 
 nearest calibrated kernel. A schedule is a template of the plan: every loop's trips and every body's bundles the
 simplest exact function of the trips, affine where one fits and else with products of two (a body unrolled over a
 loop's extent) (`_template`), so a schedule's kernels share its cycles at any trips; a schedule of fewer kernels
-than that takes the group's fallback fit over the trips (`_fallback_terms`). An inlined schedule counts the
+than that takes the group's fallback fit over the trips (`_fallback_terms`). Where the compiler pipelines a loop by
+its body's size, peeling iterations into the code around it, no template holds the plan, though its issue cycles stay
+smooth: a schedule whose template misses its own kernels by more than `DIRECT_MISS` takes a fit of its issue cycles
+over products of up to three trips where that misses them by less (`_direct`). An inlined schedule counts the
 wrapper's bundles with run's (`listing.loop_plan`) and adds no wrapper cycles apart.
 
 A kernel's cost reads only its own features, trips and role; its chains' length and number are the graph's. For
@@ -41,10 +44,11 @@ from .chain import Timeline, timeline
 from .listing import Loop, LoopPlan
 from .specialization import source_fingerprints
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 FOLDS = 5
 QUANTILES = (0.05, 0.95)
 MIN_KERNELS = 4  # a schedule's kernels its template needs; a rarer schedule's kernels take the group's fallback
+DIRECT_MISS = 0.05  # a template's largest miss of its own kernels' issue cycles past which `_direct` fits them
 
 
 @dataclass(frozen=True)
@@ -293,14 +297,15 @@ def static(models: Mapping[str, Mapping], record: Mapping) -> Optional[float]:
 
 
 def _issue(model: Mapping, trips: Sequence[int]) -> Tuple[Optional[float], str]:
-    """A kernel's issue cycles from its schedule's template, or the group's fallback fit; None, and why, where its
-    loop class was left out at calibration or its schedule has neither."""
+    """A kernel's issue cycles from its schedule's direct fit or template, or the group's fallback fit; None, and why,
+    where its loop class was left out at calibration or its schedule has none."""
     if loop_class(trips, model['thresholds']) in model.get('excluded', ()):
         return None, 'its loop class missed the calibration gate'
     schedule = model['schedules'][_schedule(model, trips)]
+    if schedule['direct'] is not None:
+        return float(np.dot(schedule['direct'], _direct_terms(trips))), ''
     if schedule['positions'] is not None:
-        values = np.rint(np.asarray(schedule['positions']) @ np.asarray(_basis(trips))).astype(int)
-        return float(_rebuild(schedule['skeleton'], [int(v) for v in values])), ''
+        return float(_templated(schedule['skeleton'], schedule['positions'], trips)), ''
     if model['fallback'] is not None:
         return float(np.dot(model['fallback'], _fallback_terms(trips))), ''
     return None, f'its schedule took {schedule["kernels"]} calibration kernels, too few to fit'
@@ -345,11 +350,13 @@ def _fit(records: Sequence[Mapping]) -> Dict[str, Dict]:
             wrappers = sorted({r['wrapper'] for r in by[name]})
             if len(wrappers) != 1:
                 raise ValueError(f'{key} {name}: wrapper cycles vary within one schedule: {wrappers}.')
+            skeleton, positions = _skeleton(by[name][0]['plan']), _template(by[name])
             schedules.append(
                 {
                     'schedule': name,
-                    'skeleton': _skeleton(by[name][0]['plan']),
-                    'positions': _template(by[name]),
+                    'skeleton': skeleton,
+                    'positions': positions,
+                    'direct': _direct(by[name], skeleton, positions),
                     'wrapper': wrappers[0],
                     'kernels': len(by[name]),
                 }
@@ -401,6 +408,12 @@ def _skeleton(plan: Mapping) -> Dict:
     return {'hardware': plan['hardware'], 'loops': [_skeleton(i) for i in plan['items'] if isinstance(i, dict)]}
 
 
+def _templated(skeleton: Mapping, positions: Sequence[Sequence[float]], trips: Sequence[int]) -> int:
+    """The issue cycles a schedule's template (`_template`) gives a kernel of its trips."""
+    values = np.rint(np.asarray(positions) @ np.asarray(_basis(trips))).astype(int)
+    return _rebuild(skeleton, [int(v) for v in values])
+
+
 def _rebuild(skeleton: Mapping, values: Sequence[int]) -> int:
     """The issue cycles of the plan `skeleton` holds at `values` (`_positions`)."""
     it = iter(values)
@@ -442,6 +455,27 @@ def _template(members: Sequence[Mapping]) -> Optional[List[List[float]]]:
         row[cols] = fit
         rows.append([round(float(v), 6) for v in row])
     return rows
+
+
+def _direct_terms(trips: Sequence[int]) -> List[float]:
+    """`_basis`, and each three loops' product: a body unrolled over two loops' extents inside a third."""
+    t = [float(v) for v in trips]
+    return [*_basis(trips), *(a * b * c for a, b, c in itertools.combinations(t, 3))]
+
+
+def _direct(members: Sequence[Mapping], skeleton: Mapping, positions) -> Optional[List[float]]:
+    """A schedule's issue cycles fitted over `_direct_terms`, of twice as many kernels as terms, where its template
+    misses its own kernels by more than `DIRECT_MISS` and the fit misses them by less; else None."""
+    terms = np.array([_direct_terms(r['trips']) for r in members])
+    if positions is None or len(members) < 2 * terms.shape[1]:
+        return None
+    issue = np.array([r['static'] for r in members], float)
+    templated = np.array([_templated(skeleton, positions, r['trips']) for r in members])
+    fit = np.linalg.lstsq(terms, issue, rcond=None)[0]
+    worst = np.abs(templated / issue - 1).max()
+    if worst <= DIRECT_MISS or np.abs(terms @ fit / issue - 1).max() >= worst:
+        return None
+    return [round(float(v), 9) for v in fit]
 
 
 def _fallback_terms(trips: Sequence[int]) -> List[float]:

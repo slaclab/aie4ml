@@ -1,5 +1,6 @@
 """Attention: its workload features, the kernel parameters its code does not read, and how calibration exercises it --
-one head, Q, K and V projected from x on the head's tiles (the head variants), its chains splitting the queries."""
+one head, Q, K and V projected from x on the head's tiles (the head variants) or by Dense ops apart (the others), its
+chains splitting the queries."""
 
 from __future__ import annotations
 
@@ -16,6 +17,14 @@ BIAS_FRAC = {8: 2, 16: 6}  # the bias's fixed point, by its width
 # Cycles a key block's bias adds to an attention's scores (its tile's transpose and shift into the accumulator), by
 # bias width: AIE-ML profiles at 64 tokens.
 BIAS_BLOCK_CYCLES = {8: 0.5, 16: 3}
+# a chain's queries and every token in 8s, to the 128 tokens the kernels take; the head and model dimensions up to
+# where a tile's banks refuse them
+SHAPE = {
+    'queries': (4, 8, 16, 24, 32, 48, 64),
+    'tokens': (8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128),
+    'head_dim': (8, 16, 24, 32, 48, 64),
+    'model_dim': (8, 16, 32, 48, 64, 80, 96),
+}
 
 
 def _attention_trips(params: Mapping[str, Any]) -> Tuple[int, ...]:
@@ -29,15 +38,22 @@ def _attention_model(name: str, point: Dict[str, Any], length: int, variant) -> 
     """One head of `point`'s tokens, head dimension and model dimension (x's columns), in chains of `length` tiles of
     `point`'s queries each: x -> Q, K, V -> Q.K^T, plus a bias of `point`'s bits -> Softmax -> .V. Its logits are int8
     (8) or, as PyTorch exports a head, the exact products (32: (T, 1, D) tensors, Q scaled down by about the root of
-    the head dimension -- a power of two, which a bias aligns to; the scale sets no code)."""
+    the head dimension -- a power of two, which a bias aligns to; the scale sets no code). A head variant projects on
+    its own tiles; the others read Q, K and V from Dense ops directed apart, which store them in `point`'s row
+    microtile and keep the search from folding them into a head."""
     from onnx import helper, numpy_helper
 
     tokens, queries, head_dim, features = point['tokens'], point['queries'], point['head_dim'], point['model_dim']
-    bias, exported = point['bias'], point['logits'] == 32
+    bias, exported, rows = point['bias'], point['logits'] == 32, point['microtile_rows']
+    projects = variant.variant_id.startswith('attention.head.')
     if tokens % queries:
         raise ConfigRefused(f'{name}: {tokens} tokens in chains of {queries} queries.')
     if bool(bias) != ('bias' in variant.supported_fusions):  # refused before lowering, which would build another op
         raise ConfigRefused(f'{name}: {variant.variant_id} takes no head with a {bias}-bit bias.')
+    if projects and rows != 8:  # a head stores no projection apart: one of the choices
+        raise ConfigRefused(f'{name}: {variant.variant_id} reads no projection stored apart.')
+    if not projects and features != 16:  # x's width sets only the Dense ops: the least they read unpadded
+        raise ConfigRefused(f'{name}: {variant.variant_id} reads no x.')
     rng = np.random.default_rng(0)
     inits = [*quant('x', 8, 4), *quant('p', 8, 8, unsigned=True), *quant('y', 8, OUT_FRAC)]
     nodes = [dequantize('x', 'x')]
@@ -48,7 +64,8 @@ def _attention_model(name: str, point: Dict[str, Any], length: int, variant) -> 
     for role in 'qkv':
         weights = rng.integers(-3, 4, size=(features, head_dim), dtype=np.int8)
         inits += [numpy_helper.from_array(weights, f'w{role}_q'), *quant(f'w{role}', 8, 4), *quant(role, 8, QKV_FRAC)]
-        nodes += [dequantize(f'w{role}', f'w{role}'), helper.make_node('MatMul', [x, f'w{role}'], [f'{role}_mm'])]
+        projection = helper.make_node('MatMul', [x, f'w{role}'], [f'{role}_mm'], name=f'{role}_proj')
+        nodes += [dequantize(f'w{role}', f'w{role}'), projection]
         nodes += requantize(f'{role}_mm', role, role)
     if exported:
         root = np.float32(2.0 ** round(np.log2(head_dim) / 2))
@@ -86,8 +103,14 @@ def _attention_model(name: str, point: Dict[str, Any], length: int, variant) -> 
     nodes += requantize('ctx', 'y', 'y')
     graph_inputs = [graph_input(n, b, s, u) for n, (b, u, s) in inputs.items()]
     graph = model(name, nodes, graph_inputs, (*batch, tokens, head_dim), inits)
-    directives = {'parallelism': {'cas_num': tokens // queries, 'cas_length': length, 'contract': 'outer'}}
-    return graph, {'attn': directives}, zeros(inputs)
+    directives = {'attn': {'parallelism': {'cas_num': tokens // queries, 'cas_length': length, 'contract': 'outer'}}}
+    if not projects:
+        for role in 'qkv':
+            directives[f'{role}_proj'] = {
+                'parallelism': {'cas_num': 1, 'cas_length': 1, 'contract': 'outer'},
+                'microtiling': {'microtile_m': rows, 'microtile_k': 8, 'microtile_n': 8},
+            }
+    return graph, directives, zeros(inputs)
 
 
 def _attention(node, config) -> int:
@@ -145,15 +168,9 @@ ATTENTION = CostDescriptor(
         'io_route',
     ),
     space=CalibrationSpace(
-        choices={'bias': (0, 8, 16), 'logits': (32, 8)},
-        # a chain's queries and every token in 8s, to the 128 tokens the kernels take; the head and model dimensions
-        # up to where a tile's banks refuse them
-        shape={
-            'queries': (4, 8, 16, 24, 32, 48, 64),
-            'tokens': (8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128),
-            'head_dim': (8, 16, 24, 32, 48, 64),
-            'model_dim': (8, 16, 32, 48, 64, 80, 96),
-        },
+        # the rows of the microtile Dense ops store Q, K and V in: AIE-ML's two, AIE-MLv2's 8
+        choices={'bias': (0, 8, 16), 'logits': (32, 8), 'microtile_rows': (4, 8)},
+        shape=SHAPE,
         lengths=(1, 2),
         build=_attention_model,
     ),

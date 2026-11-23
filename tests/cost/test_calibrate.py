@@ -182,6 +182,24 @@ def test_the_gate_samples_the_loop_classes_a_fit_misses_and_ignores_kernels_it_c
     assert missed == {f'dense.b.r.v1 single {GROUP} {loop}'}
 
 
+def test_a_survey_keeps_its_variants_kernels_not_those_feeding_it(tmp_path):
+    """A whole attention reads Q, K and V from Dense ops directed apart, in the microtile chosen: the survey's kernels
+    are the attention's alone."""
+    space = dataclasses.replace(
+        DESCRIPTORS['attention'].space,
+        choices={'bias': (0,), 'logits': (8,), 'microtile_rows': (4,)},
+        shape={'queries': (16,), 'tokens': (32,), 'head_dim': (16,), 'model_dim': (16,)},
+        lengths=(1,),
+    )
+    variant = next(v for v in get_op_impl_registry().candidates('attention') if v.variant_id == 'attention.i8.v1')
+    plan = Plan(space, variant, 'xc2ve3858-ssva2112-2mp-e-s', 'C', {}, tmp_path, jobs=1)
+    plan.survey({})
+    ((group, length),) = plan.surveyed
+    (design,) = plan.surveyed[group, length]
+    assert {kernel['variant'] for kernel in design['kernels']} == {'attention.i8.v1'}
+    assert json.loads(group)['microtile_rows.q'] == 4
+
+
 def test_a_survey_model_is_held_to_its_directed_tiles():
     """Lowering may use only the tiles a survey model's parallelism directives give it; a model of an undirected
     layer has no such bound."""

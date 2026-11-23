@@ -55,6 +55,7 @@ from .variants.onnx_models import digest
 
 # What lowering raises for a model it does not build: refused, not implemented, or past the design search's limit.
 UNBUILT = (ConfigRefused, NotImplementedError, SearchLimit)
+ROLES = {word: role for descriptor in DESCRIPTORS.values() for word, role in descriptor.roles.items()}
 FIT, VALIDATE, GROW = 16, 4, 8  # points per group and chain length: first fit and validation, and more per round
 BATCH = 8  # compile-only designs a compile takes at once: 21 s a kernel, against 51 alone (AIE-MLv2)
 # Graph iterations simulated: their six output gaps hold whole periods of a pipeline whose outputs alternate every one,
@@ -210,7 +211,10 @@ def _preflight(plans: List['Plan'], evidence: 'Evidence', jobs: int, threads: in
     empty = sorted(v for v, design in largest.items() if design is None)
     if empty:
         raise RuntimeError(f'{empty}: lowering accepts no single-kernel design of their calibration space.')
-    jobs_ = [(p.model(largest[p.variant.variant_id]), p.part, threads, p.out.parent / 'preflight') for p in plans]
+    jobs_ = [
+        (p.model(largest[p.variant.variant_id]), p.variant.variant_id, p.part, threads, p.out.parent / 'preflight')
+        for p in plans
+    ]
     with ProcessPoolExecutor(max_workers=jobs) as pool:
         listings = list(pool.map(_least_listing, jobs_))
     forms = {(generation, compiler_version(listing)) for listing in listings}
@@ -248,15 +252,18 @@ def _preflight(plans: List['Plan'], evidence: 'Evidence', jobs: int, threads: in
 
 
 def _least_listing(job) -> Path:
-    """One design compiled: the listing of its first kernel."""
-    (model, directives, _), part, threads, out = job
+    """One design compiled: the listing of its first kernel of the variant."""
+    (model, directives, _), variant_id, part, threads, out = job
     name = f'least_{model.graph.name}_{digest(directives)}'
     shutil.rmtree(out / name, ignore_errors=True)
-    _lowered(model, directives, part, name, out, written=True).build('compile', jobs=threads, log_to_stdout=False)
-    listing = next(iter(sorted((out / name / 'Work' / 'aie').glob('*/Release/*.lst'))), None)
-    if listing is None:
-        raise RuntimeError(f'{name}: compiled, but no kernel listing to read.')
-    return listing
+    m = _lowered(model, directives, part, name, out, written=True)
+    m.build('compile', jobs=threads, log_to_stdout=False)
+    report = json.loads((out / name / 'Work' / 'reports' / 'compiler_report.json').read_text())
+    ours = {sanitize_identifier(i.name) for i in m.context.ir.execution if i.variant.variant_id == variant_id}
+    tile = next((kernel.tile for kernel in compiled_kernels(report, ROLES) if kernel.graph in ours), None)
+    if tile is None:
+        raise RuntimeError(f'{name}: compiled, but no kernel of {variant_id} to read.')
+    return out / name / 'Work' / 'aie' / tile / 'Release' / f'{tile}.lst'
 
 
 class Evidence:
@@ -457,8 +464,8 @@ class Plan:
 
 
 def _survey(job: Tuple) -> Optional[Dict]:
-    """One choice, shape point and chain length of a variant, lowered: what its kernels are, or None if lowering
-    refuses it or it selects another variant."""
+    """One choice, shape point and chain length of a variant, lowered: what its kernels are -- not those of the ops
+    feeding it -- or None if lowering refuses it or it selects another variant."""
     variant_id, part, compiler, choice, point, length, out = job
     warnings.filterwarnings('ignore')
     variant = _variant(variant_id)
@@ -470,6 +477,8 @@ def _survey(job: Tuple) -> Optional[Dict]:
         return None
     kernels = []
     for inst in m.context.ir.execution:
+        if inst.variant.op_type != variant.op_type:
+            continue
         spec = kernel_specialization(inst)
         if spec.variant_id != variant_id:
             return None
@@ -488,6 +497,8 @@ def _survey(job: Tuple) -> Optional[Dict]:
             }
             for role in sorted(set(spec.roles))
         ]
+    if not kernels:  # its op left unfused
+        return None
     features = kernels[0]['features']
     return {'name': name, 'choice': choice, 'point': point, 'length': length, 'group': kernels[0]['group'],
             'features': features, 'kernels': kernels}  # fmt: skip
@@ -756,7 +767,7 @@ def _measure(job, out: Path) -> Dict[str, Dict]:
     report = json.loads((project / 'Work' / 'reports' / 'compiler_report.json').read_text())
     instances = {sanitize_identifier(inst.name): inst for inst in m.context.ir.execution}
     found = {}
-    for kernel in compiled_kernels(report, {k: v for d in DESCRIPTORS.values() for k, v in d.roles.items()}):
+    for kernel in compiled_kernels(report, ROLES):
         spec = kernel_specialization(instances[kernel.graph])
         role = kernel.role
         if role is None:  # a kernel no cascade specialises: the one tile of its graph
@@ -806,7 +817,8 @@ def _measured(project: Path) -> Optional[Dict[str, float]]:
 
 def _directed_tiles(directives: Mapping[str, Mapping]) -> Optional[int]:
     """The tiles the layers' parallelism directives give them, or None where one has none: a survey model's design
-    is its variant's one op, so lowering that would split it into other ops is refused at once, not searched."""
+    is its variant's one op and the ops directed to feed it, so lowering that would split it into other ops is refused
+    at once, not searched."""
     pars = [d.get('parallelism') for d in directives.values()]
     return None if not pars or None in pars else sum(int(p['cas_num']) * int(p['cas_length']) for p in pars)
 

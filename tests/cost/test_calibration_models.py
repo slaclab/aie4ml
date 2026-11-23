@@ -17,7 +17,7 @@ from ops.test_softmax import _exp_oracle, _hccs_oracle  # noqa: E402
 
 PART = 'vek385_base'
 DENSE8 = {'act_bits': 8, 'weight_bits': 8, 'out_bits': 8, 'bias': True, 'relu': True, 'pool': 0}
-HEAD = {'head_dim': 16, 'model_dim': 64}
+HEAD = {'head_dim': 16, 'model_dim': 64, 'microtile_rows': 8}
 
 # Per variant, choices and shape points the sampled lattice reaches: the transformer's shapes, one sample, a
 # three-tile cascade (every role), and wider operands.
@@ -44,6 +44,12 @@ CASES = [
     ('layer_norm.i8.v1', {'microtile': (8, 8), 'rows': 16, 'cols': 128}, 1),
     ('attention.head.bias.i8.v1', {'bias': 8, 'logits': 32, **HEAD, 'queries': 16, 'tokens': 64}, 2),
     ('attention.head.i8.v1', {'bias': 0, 'logits': 8, **HEAD, 'queries': 32, 'tokens': 32, 'model_dim': 32}, 1),
+    (
+        'attention.i8.v1',
+        {'bias': 0, 'logits': 8, **HEAD, 'model_dim': 16, 'microtile_rows': 4, 'queries': 16, 'tokens': 32},
+        2,
+    ),
+    ('attention.bias.i8.v1', {'bias': 16, 'logits': 32, **HEAD, 'model_dim': 16, 'queries': 32, 'tokens': 64}, 1),
 ]
 
 
@@ -79,7 +85,8 @@ def test_a_calibration_model_computes_what_it_means(variant_id, point, length, t
         project_name='proj',
     )
     aie.compile()
-    assert {inst.variant.variant_id for inst in aie.context.ir.execution} == {variant_id}
+    ops = aie.context.ir.execution
+    assert {inst.variant.variant_id for inst in ops if inst.variant.op_type == variant.op_type} == {variant_id}
 
     got = aie.predict(feeds, simulator='x86', quantize_in=False, dequantize_out=False, aie_profile=False)
     got = np.asarray(next(iter(got.values())) if isinstance(got, dict) else got).astype(np.int64)
@@ -116,5 +123,6 @@ def test_every_cost_feature_is_held_by_some_variant(tmp_path):
         model, directives, _ = DESCRIPTORS[variant.op_type].space.build('calib', point, length, variant)
         lowered = _lowered(model, directives, PART, variant_id.replace('.', '_'), tmp_path)
         for inst in lowered.context.ir.execution:
-            held[variant.op_type] |= set(kernel_specialization(inst).features)
+            if inst.variant.op_type == variant.op_type:  # not the Dense ops feeding a whole attention
+                held[variant.op_type] |= set(kernel_specialization(inst).features)
     assert held == {op: set(spec.features) for op, spec in DESCRIPTORS.items()}

@@ -28,7 +28,7 @@ Link = Tuple[int, int, str]  # (column, row, side) of a switch, row -1 the memor
 
 @dataclass(frozen=True)
 class Unplaced:
-    """A stream end under the array before `PlaceBelowArray` chose its tile: a memory-tile buffer's port, `offset`
+    """A stream end under the array before `PlaceStreamEnds` chose its tile: a memory-tile buffer's port, `offset`
     tiles past the buffer's (`memtile_tile`), or a PLIO (`plio_tile`)."""
 
     end: str  # the buffer's name, or the PLIO's endpoint
@@ -161,7 +161,7 @@ def _fits(streams, ports, columns: Optional[int]) -> bool:
 
 
 def memtile_tile(buffer, port: int, channels: int):
-    """The memory tile one port of a shared buffer streams from or to: its buffer's (`PlaceBelowArray`), the ports
+    """The memory tile one port of a shared buffer streams from or to: its buffer's (`PlaceStreamEnds`), the ports
     past a tile's DMA channels on the next tile's, as `dma_resources.pool_use` counts them."""
     place = buffer.get('place')
     if place is None:
@@ -170,7 +170,7 @@ def memtile_tile(buffer, port: int, channels: int):
 
 
 def plio_tile(plan, endpoint: str):
-    """The shim tile a PLIO (`ifm[k]` or `ofm[k]`) streams from or to: in its column (`PlaceBelowArray`)."""
+    """The shim tile a PLIO (`ifm[k]` or `ofm[k]`) streams from or to: in its column (`PlaceStreamEnds`)."""
     columns = plan.get('plio_columns')
     if columns is None:
         return Unplaced(endpoint)
@@ -181,7 +181,7 @@ def plio_tile(plan, endpoint: str):
 def plan_streams(ctx) -> Dict[str, Tuple[object, Set[object]]]:
     """The physical plan's streams by source port -- each hand-over not in shared memory: a DMA between tiles, each
     memory-tile writer and reader, each merge writer, each PLIO -- as (its tile, its targets' tiles), a memory-tile
-    buffer's port and a PLIO `Unplaced` before `PlaceBelowArray`."""
+    buffer's port and a PLIO `Unplaced` before `PlaceStreamEnds`."""
     physical = ctx.ir.physical
     graphs = {sanitize_identifier(inst.name): inst for inst in ctx.ir.execution}
     buffers = {buffer['name']: buffer for buffer in physical.plan.get('buffers', ())}

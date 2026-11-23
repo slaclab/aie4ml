@@ -14,13 +14,10 @@ from ..base import AIEPass
 class ContiguousMemtileTiles(AIEPass):
     """Hold a memory-tile buffer block by block where all its walks move whole blocks of one shape.
 
-    A memory tile holds its tensor plainly, so a walk of tiles narrower than the buffer's rows reaches it a tile row
-    at a time, each row a bank access of its own; its banks interleave every few bytes, and the ports' accesses
-    collide. Holding each block contiguous instead -- the buffer's rank doubled: a block's own axes, then the blocks'
-    -- leaves every walk moving the same elements in the same order, a block per run. The walks' tiles agree but
-    along their slowest axis, a run of whole blocks there (a matmul's panel of microtiles). A block whose rows span
-    the buffer's is contiguous already. A walk that fills zeros keeps its buffer plain: a padded walk of rank above
-    two has no measured BD cost."""
+    Held plainly, a buffer is reached a tile row at a time by walks of tiles narrower than its rows, and the ports'
+    row accesses collide in its interleaved banks; held block by block (its rank doubled: a block's axes, then the
+    blocks'), every walk moves a block per run. A walk that fills zeros keeps its buffer plain: a padded walk of rank
+    above two has no measured BD cost."""
 
     def __init__(self):
         self.name = 'contiguous_memtile_tiles'

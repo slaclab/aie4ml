@@ -489,7 +489,7 @@ class _ResidualDenseMixin:
         config = super().resolve(node, device, directives, input_contracts)
         if config.row_blocks == 1:
             raise ConfigRefused(f'{node.name}: a residual adds to two or four row microtiles a step, not one.')
-        residual = _residual(node)
+        residual = input_tensor_for_role(node, 'residual')
         precision = {
             **config.precision,
             'rows': resolve_exact_storage_dtype(
@@ -521,7 +521,7 @@ class _ResidualDenseMixin:
         return {**super().kernel_params(node, config), 'residual': _residual_config(node, config)}
 
     def describe_input_staging(self, node, config, tensor_name, port):
-        if tensor_name != _residual(node).name:
+        if tensor_name != input_tensor_for_role(node, 'residual').name:
             return super().describe_input_staging(node, config, tensor_name, port)
         staging = self.describe_output_staging(node, config, node.outputs[0].name, port)
         return dataclasses.replace(staging, access='read', boundary_dimension=staging.io_boundary_dimension)
@@ -539,7 +539,8 @@ class _ResidualDenseMixin:
         ports = super().build_ports(node, config)
         length, chains = int(config.parallelism.cas_length), int(config.parallelism.cas_num)
         endpoints = tuple((f'kk[{chain * length + length - 1}].in[3]',) for chain in range(chains))
-        inputs = {**ports.inputs, _residual(node).name: PortBinding('in2', chains, PORT_KIND_BUFFER, endpoints)}
+        residual = input_tensor_for_role(node, 'residual').name
+        inputs = {**ports.inputs, residual: PortBinding('in2', chains, PORT_KIND_BUFFER, endpoints)}
         return PortMap(inputs=inputs, outputs=ports.outputs)
 
 
@@ -551,10 +552,6 @@ class DenseResidualOpImplVariant(_ResidualDenseMixin, DenseOpImplVariant):
 @register_variant
 class DenseRowWiseResidualOpImplVariant(_ResidualDenseMixin, DenseRowWiseOpImplVariant):
     variant_id = 'dense.b.r.row.residual.v1'
-
-
-def _residual(node):
-    return input_tensor_for_role(node, 'residual')
 
 
 def _residual_config(node, config: DenseConfig) -> DenseResidualConfig:

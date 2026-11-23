@@ -28,9 +28,9 @@ Tile = Tuple[int, int]
 _SOLVE_TIME = 10.0
 
 
-class PlaceBelowArray(AIEPass):
+class PlaceStreamEnds(AIEPass):
     def __init__(self):
-        self.name = 'place_below_array'
+        self.name = 'place_stream_ends'
 
     def transform(self, model_or_ctx) -> bool:
         ctx = get_backend_context(model_or_ctx)

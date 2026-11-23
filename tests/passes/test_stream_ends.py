@@ -1,11 +1,11 @@
-"""Memory-tile buffers and PLIOs placed by aie4ml (`PlaceBelowArray`) and their streams routed from there."""
+"""Memory-tile buffers and PLIOs placed by aie4ml (`PlaceStreamEnds`) and their streams routed from there."""
 
 from __future__ import annotations
 
 import numpy as np
 import pytest
 from aie4ml.errors import ConfigRefused
-from aie4ml.passes.transport import PlaceBelowArray
+from aie4ml.passes.transport import PlaceStreamEnds
 from aie4ml.passes.transport.routing import _candidates
 from aie4ml.passes.verify_physical import verify_stream_routes
 from aie4ml.writer import AIEProjectEmitter
@@ -79,7 +79,7 @@ def test_buffers_no_placement_routes_refuse_the_design(tmp_path, monkeypatch):
     monkeypatch.setitem(ctx.device.stream_switch_ports, 'North', 3)
     monkeypatch.setitem(ctx.device.stream_switch_ports, 'South', 1)
     with pytest.raises(ConfigRefused, match='no placement'):
-        PlaceBelowArray().transform(ctx)
+        PlaceStreamEnds().transform(ctx)
 
 
 def test_plios_take_pl_columns_within_their_shim_channels(tmp_path, monkeypatch):
@@ -96,7 +96,7 @@ def test_plios_take_pl_columns_within_their_shim_channels(tmp_path, monkeypatch)
     for port, col in enumerate(inputs):
         assert f'location<PLIO>(plio_data[{port}]) = shim({col});' in app
     monkeypatch.setitem(ctx.device.plios_per_shim, 'inputs', 1)
-    PlaceBelowArray().transform(ctx)
+    PlaceStreamEnds().transform(ctx)
     inputs = plan['plio_columns']['ifm']
     assert len(set(inputs)) == len(inputs)
 

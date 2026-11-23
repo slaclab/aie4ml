@@ -17,8 +17,8 @@ from .passes import (
     LegalizeMemtilePortLimits,
     MaterializeMemoryPlan,
     PackKernelArtifacts,
-    PlaceBelowArray,
     PlaceKernels,
+    PlaceStreamEnds,
     Resolve,
     TimeDesign,
     VerifyPhysicalPlan,
@@ -45,7 +45,7 @@ DEFAULT_PIPELINE = (
     MaterializeMemoryPlan,
     CompactBufferRank,
     ContiguousMemtileTiles,
-    PlaceBelowArray,
+    PlaceStreamEnds,
     VerifyPhysicalPlan,
     TimeDesign,
 )

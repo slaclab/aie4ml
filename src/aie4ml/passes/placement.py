@@ -476,26 +476,11 @@ def _build_graph(ctx, col_offset: int, row_offset: int) -> GraphSpec:
 
 
 class PlaceKernels(AIEPass):
-    """
-    Graph-aware AIE kernel placement: the placement the constraint solver (`placement_solver`) ranks best by the
-    design's ranking (`ranking.RANKING`, AIEConfig Optimize), deciding which hand-overs are one shared buffer, then laid
-    out (`tidy_placement`): what the rest of the pipeline builds on, so a design the search tries is checked as it is
-    built. A placement the IR already holds -- the design the search kept, with its estimate -- stays as it is.
-
-    Parameters
-    ----------
-    lam:
-        Weight on vertical edge distance in the layout, the last criterion:
-          |Δcol| + lam * |Δrow|
-
-    mu:
-        Row-bias weight in the layout:
-          + mu * Σ(node.row)
-
-    bound, beat:
-        For a design the search tries: its bound on the placed criteria, which a placement reaching is proven the
-        best, and what the placement must rank to beat (`ranking.to_beat`).
-    """
+    """The placement the constraint solver (`placement_solver`) ranks best by the design's ranking, deciding which
+    hand-overs are one shared buffer, then laid out (`tidy_placement`); a placement the IR already holds, the design
+    the search kept, stays. The layout weighs an edge |Δcol| + `lam` |Δrow| and the rows + `mu` Σ row. For a design
+    the search tries, `bound` is its bound on the placed criteria, which a placement reaching is proven the best, and
+    `beat` what the placement must rank to beat (`ranking.to_beat`)."""
 
     def __init__(
         self,

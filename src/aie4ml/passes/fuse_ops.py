@@ -147,9 +147,8 @@ class FuseOps(AIEPass):
 
 
 def fuse_residuals(model_or_ctx) -> bool:
-    """Fuse each Add of a residual into the op producing its other operand, where that op's family fuses one
-    (`_fuse_residual`). The design search weighs it (`pipeline.SEARCHED_REWRITES`): the Add's tile and hand-over go,
-    but the op's last kernels do its work, which can lengthen the interval."""
+    """Fuse each residual Add into the op producing its other operand (`_fuse_residual`). A searched rewrite: it saves
+    the Add's tile and hand-over, but the op's last kernels take its work, which can lengthen the interval."""
     graph = get_backend_context(model_or_ctx).ir.logical
     changed = False
     for add in [node for node in graph.nodes if node.op_type == 'add']:
@@ -158,11 +157,8 @@ def fuse_residuals(model_or_ctx) -> bool:
 
 
 def _fuse_residual(graph, add) -> bool:
-    """An undirected Add, with no activation and no view of its operands, into the op producing one of them where
-    that op's family fuses a residual: the op rounds its rows as the Add read them (FusedResidual), adds the other
-    operand, the residual, and writes the sum. The Add stays where that op's rows are read elsewhere, it pools them,
-    adds a residual already or reads or writes through a view, it reads the residual itself, the residual is read
-    through a view, or an operand is not quantized alike in shape and rounding."""
+    """Whether `add` fused into the op producing one operand, its rows: the op rounds them as the Add read them
+    (`FusedResidual`) and adds the other operand, the residual."""
     if add.directives or add.attributes:
         return False
     out = add.outputs[0]

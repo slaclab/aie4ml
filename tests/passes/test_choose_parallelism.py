@@ -224,11 +224,15 @@ def test_a_design_placement_finds_nothing_for_in_its_time_is_cut_unproven(tmp_pa
     assert 'a design found no placement within AIEConfig PlacerTime' in ctx.ir.optimizer['doubts']
 
 
+_REFUSED = object()  # the outcome of a build a check refuses
+
+
 class _Listed:
     """A search (`choose_parallelism._Search`) over `designs`, ranks best first, whose builds take the next of the
-    shared `outcomes`: the rank placed, or None for no placement."""
+    shared `outcomes`: the rank placed, None for no placement, or _REFUSED."""
 
     builds = 10
+    refusal_limit = 10
 
     def __init__(self, shared, designs):
         self.shared, self.alternatives, self.designs, self.solves = shared, {}, list(designs), 0
@@ -245,19 +249,37 @@ class _Listed:
 
     def build(self, design, picks, best):
         self.designs.remove(design)
-        self.shared.built += 1
         placed = self.shared.outcomes.pop(0)
+        if placed is _REFUSED:
+            self.shared.refused += 1
+            return None
+        self.shared.built += 1
         return None if placed is None else (placed, 'built')
+
+    def _failure(self, what, budget=None):
+        return what
 
 
 def test_a_search_solves_again_only_where_its_floor_ranks_it_nearest():
     """A search's last solve bounds its designs left: the search behind is solved once, and the builds stop where no
     floor ranks better than the best built."""
-    shared = SimpleNamespace(built=0, doubts=[], outcomes=[None, (2,)])
+    shared = SimpleNamespace(built=0, refused=0, doubts=[], outcomes=[None, (2,)])
     near = _Listed(shared, [(1,), (2,), (3,)])
     behind = _Listed(shared, [(4,)])
     search, design, _ = choose_parallelism._best_buildable([near, behind])
     assert (search, design) == (near, (2,)) and (near.solves, behind.solves) == (2, 1)
+
+
+def test_designs_refused_once_built_take_no_build_but_stop_at_the_refusal_limit():
+    """A design a check refuses once built takes none of SearchBuilds but one of SearchRefusals: a search refused
+    every time stops at the limit, a design possibly left, instead of building every design it has."""
+    shared = SimpleNamespace(built=0, refused=0, doubts=[], outcomes=[_REFUSED] * 3)
+    search = _Listed(shared, [(1,), (2,), (3,)])
+    search.refusal_limit = 2
+    limit = r'2 designs refused once built \(AIEConfig SearchRefusals'
+    with pytest.raises(choose_parallelism.SearchLimit, match=limit):
+        choose_parallelism._best_buildable([search])
+    assert (shared.built, shared.refused, search.designs) == (0, 2, [(3,)])
 
 
 def test_a_search_that_builds_nothing_says_whether_it_hit_a_limit(tmp_path, monkeypatch):

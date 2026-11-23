@@ -14,9 +14,10 @@ always yields one design. Which hand-overs are one shared buffer is placement's 
 known, so the search ranks each design by its bound: every leg that some placement can share taken as shared. The
 rest of the pipeline builds designs in the order of their bounds, placement ranking each one's placements by the same
 ranking (`PhysicalIR.estimate`), until the next bound ranks no better than the best design built: that one is the best
-there is, unless a solve ran out of time or the builds reached AIEConfig SearchBuilds, which
-`ctx.ir.optimizer['proven']` records. A bound sees no conflict between hand-overs some placement shares each, which
-placement alone can tell, so where placement shares fewer than the bound the builds bound the effort, not the proof.
+there is, unless a solve ran out of time, the builds reached AIEConfig SearchBuilds or the designs a check refused
+once built AIEConfig SearchRefusals, which `ctx.ir.optimizer['proven']` records. A bound sees no conflict between
+hand-overs some placement shares each, which placement alone can tell, so where placement shares fewer than the bound
+the builds bound the effort, not the proof.
 A design placement refuses is excluded, with every design placement sees alike.
 
 A hand-off is direct only where producer and consumer write and read the same blocks, so the block height is chosen
@@ -454,7 +455,7 @@ class _Shared:
     unbuilt: Dict[str, int] = field(default_factory=lambda: defaultdict(int))  # the designs not built, by why
     doubts: List[str] = field(default_factory=list)  # why the design found may not be the best there is
     built: int = 0  # designs built, by the searches of every block height (AIEConfig SearchBuilds)
-    refused: int = 0  # designs a check refused once built, which SearchBuilds does not count
+    refused: int = 0  # designs a check refused once built (AIEConfig SearchRefusals), which SearchBuilds does not count
 
 
 class _Search:
@@ -469,6 +470,10 @@ class _Search:
         self.builds = int(ctx.aie_config.get('SearchBuilds', 4))
         if self.builds < 1:
             raise ValueError(f'AIEConfig SearchBuilds={self.builds} must be positive.')
+        # the designs of one graph a check may refuse once built (`build`): each takes a build's time but no build
+        self.refusal_limit = int(ctx.aie_config.get('SearchRefusals', 64))
+        if self.refusal_limit < 1:
+            raise ValueError(f'AIEConfig SearchRefusals={self.refusal_limit} must be positive.')
         device = ctx.device
         self.costs = costs(device)  # the cycles designs are ranked by
         # the tiles kernels and their buffers may take: the placement region, and the column west and row south of
@@ -1177,7 +1182,7 @@ class _Search:
         which placement then spares ranking; a design placement finds no placement for with every design placement
         sees alike (`_Placed`) -- where placement found none only within its time, the design found is not proven the
         best; both in every search (`_Shared`). Any other refusal is cut alone, and takes none of the builds AIEConfig
-        SearchBuilds allows."""
+        SearchBuilds allows but one of the refusals AIEConfig SearchRefusals allows."""
         alternatives, shared = self.alternatives, self.shared
         built = self._build(bound, best)
         if isinstance(built, ConfigRefused) and not isinstance(built, (PlacementOutranked, PlacementInfeasibleError)):
@@ -1271,11 +1276,12 @@ class _Search:
             return refusal
         return trial
 
-    def _failure(self, what: str) -> str:
+    def _failure(self, what: str, budget: Optional[str] = None) -> str:
+        """Why the search failed, `budget` the AIEConfig limit it reached, if any."""
         lines = [f'choose_parallelism ({self.mode}, MaxTiles={self.max_tiles}): {what}.']
-        if what.startswith('search limit'):
+        if budget is not None:
             lines.append(
-                '  A design may still exist: raise AIEConfig SearchBuilds, or give some layers a parallelism directive '
+                f'  A design may still exist: raise AIEConfig {budget}, or give some layers a parallelism directive '
                 'to narrow the search.'
             )
         for name, messages in self.refusals.items():
@@ -1289,12 +1295,13 @@ def _best_buildable(searches: List[_Search]) -> Tuple[_Search, _Design, Any]:
     """The best-ranked design the rest of the pipeline builds, of any of `searches`: its search, the design as placed
     (`_Search._as_placed`) and the context it was built in. Designs are built in the order of their bounds, whichever
     search -- of a block height, of a graph -- they are of, until the next ranks no better than the best built, which
-    no design left can then beat; the searches of a graph that built AIEConfig SearchBuilds designs build no more.
+    no design left can then beat; the searches of a graph that built AIEConfig SearchBuilds designs, or had AIEConfig
+    SearchRefusals refused once built, build no more.
     The designs cut since a search solved only tighten its constraint program, so its best design left ranks no better
     than the one its last solve found, the floor it is ranked by: a search solves again only where its floor ranks it
     nearest and the designs built may have changed its best (`_Search.fresh`)."""
     searches = list(searches)
-    builds = searches[0].builds
+    builds, refusals = searches[0].builds, searches[0].refusal_limit
     left: Dict[_Search, Optional[tuple]] = {}  # by search: its best design left (`_Search.bound`), not built yet
     floors: Dict[_Search, tuple] = {}  # by search: the rank of its last solve's design
     nothing = (math.inf,)  # the rank of no design, past every design's
@@ -1307,8 +1314,13 @@ def _best_buildable(searches: List[_Search]) -> Tuple[_Search, _Design, Any]:
                 break  # no design left ranks better
             if search in left and search.fresh(left[search]):
                 shared = search.shared  # its graph's
-                if shared.built == builds:  # a better design of the graph may exist
-                    failure = search._failure(f'search limit: {builds} designs built (AIEConfig SearchBuilds)')
+                if shared.built == builds or shared.refused == refusals:  # a better design of the graph may exist
+                    budget, what = (
+                        ('SearchBuilds', f'{builds} designs built')
+                        if shared.built == builds
+                        else ('SearchRefusals', f'{refusals} designs refused once built')
+                    )
+                    failure = search._failure(f'search limit: {what} (AIEConfig {budget})', budget)
                     shared.doubts.append(failure.splitlines()[0])
                     limit = limit or SearchLimit(failure)
                     searches = [other for other in searches if other.shared is not shared]

@@ -37,8 +37,9 @@ The search builds designs in the order of their best case -- every hand-over som
 -- until none left can beat the best placed one, which then is the best there is (`proven`). Whether hand-overs some
 placement shares each can all be shared at once only placement tells, so on a crowded array many designs may rank
 better than they place: at most `SearchBuilds` designs are built (default 4), and the best of them is kept, not proven
-the best. A design placement finds no placement for within its time is cut as one it cannot place, and the design
-kept is then not proven the best. A rewrite that pays only in some designs (an attention head absorbing its
+the best. A design a later check refuses once built takes none of those builds, but at most `SearchRefusals` (default
+64) are refused before the search stops the same way. A design placement finds no placement for within its time is
+cut as one it cannot place, and the design kept is then not proven the best. A rewrite that pays only in some designs (an attention head absorbing its
 projections, a residual sum fused into its Dense) is searched with and without, in every combination, the designs of
 every graph built in this one order, each graph within its own builds.
 

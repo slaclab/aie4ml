@@ -115,8 +115,9 @@ DENSE = CostDescriptor(
         # the design's tensor names and routes; the kernel's own tile is its features
         'io_views',
         'io_route',
-        # a fused residual's shifts, as the Dense's own
+        # a fused residual's shifts, as the Dense's own; a fused pool's (2 and 6 compile to one plan in every role)
         'residual.*',
+        'pool.shift',
     ),
     space=CalibrationSpace(
         choices={

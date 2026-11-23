@@ -5,6 +5,7 @@ import math
 from typing import ClassVar
 
 from ....aie_types import FloatIntent
+from ....errors import ConfigRefused
 from ....ir.graph import OpNode, input_tensor_for_role
 from ...base import (
     KERNEL_BANKS,
@@ -210,7 +211,7 @@ class AddOpImplVariant(OpImplVariant):
     def validate_config(self, node: OpNode, config: AddConfig, _device) -> None:
         elements = int(math.prod(config.io_views[input_tensor_for_role(node, 'lhs').name].tile))
         if elements % int(config.vec_size):
-            raise ValueError(
+            raise ConfigRefused(
                 f'{node.name}: a tile of {elements} elements is not whole {config.vec_size}-element vectors, which '
                 'the add kernel steps through.'
             )

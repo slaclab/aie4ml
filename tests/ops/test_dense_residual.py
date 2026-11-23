@@ -113,6 +113,30 @@ def test_rows_read_beyond_the_sum_keep_it_an_add(tmp_path):
     assert _adds(ctx) == ['a_add_aie']
 
 
+def test_an_add_option_short_of_a_vector_is_refused_not_an_error(tmp_path):
+    """A one-row sum the search would give AIE-ML's add kernel in less than one 64-element vector: that option is
+    refused, and the search lowers the model through the options left."""
+    rows, features = 1, 8
+    nodes: list = []
+    dq(nodes, 'x_q', 'x', 'x')
+    dq(nodes, 'w_q', 'w', 'w')
+    nodes.append(helper.make_node('MatMul', ['x', 'w'], ['mm'], name='fc'))
+    qdq(nodes, 'mm', 'yd', 'y')
+    nodes.append(helper.make_node('Add', ['yd', 'x'], ['sum'], name='add'))
+    qdq(nodes, 'sum', 'out', 'out')
+    weights = np.random.default_rng(3).integers(-64, 64, (features, features), dtype=np.int8)
+    initializers = [*qparams('x', frac=4), *qparams('w', frac=7), *qparams('y', frac=4), *qparams('out', frac=3)]
+    model = make_model(
+        'small_residual',
+        nodes=nodes,
+        inputs=[('x_q', TensorProto.INT8, [rows, features])],
+        outputs=[('out', TensorProto.FLOAT, [rows, features])],
+        initializers=[*initializers, numpy_helper.from_array(weights, 'w_q')],
+    )
+    ctx = lower(model, tmp_path, {'fc': parallelism(1, contract='inner')}, part=PARTS['aie-ml'])
+    assert {inst.variant.op_type for inst in ctx.ir.execution} <= {'dense', 'add'}
+
+
 def test_a_dense_on_streams_keeps_its_sum_an_add(tmp_path):
     """No stream variant fuses a residual: a Dense asked for stream ports leaves its sum to the Add."""
     ctx = _searched(_model(), tmp_path, PARTS['aie-mlv2'], {'fc2': {'ports': {'outputs': 'stream'}}})

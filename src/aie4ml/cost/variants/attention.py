@@ -149,10 +149,10 @@ ATTENTION = CostDescriptor(
         # a chain's queries and every token in 8s, to the 128 tokens the kernels take; the head and model dimensions
         # up to where a tile's banks refuse them
         shape={
-            'queries': (8, 16, 24, 32, 48, 64),
-            'tokens': (16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128),
+            'queries': (4, 8, 16, 24, 32, 48, 64),
+            'tokens': (8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128),
             'head_dim': (8, 16, 24, 32, 48, 64),
-            'model_dim': (16, 32, 48, 64, 80, 96),
+            'model_dim': (8, 16, 32, 48, 64, 80, 96),
         },
         lengths=(1, 2),
         build=_attention_model,

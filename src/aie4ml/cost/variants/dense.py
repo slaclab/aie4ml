@@ -129,7 +129,7 @@ DENSE = CostDescriptor(
         },
         # from one sample (the one-row-block kernel) to the row blocks a tiling widens to: every code group a shape
         # selects, at its least work and up to the tile's memory
-        shape={'rows': (1, *sizes(8, 512)), 'k': sizes(16, 512), 'n': sizes(16, 512)},
+        shape={'rows': (1, 2, 4, *sizes(8, 512)), 'k': (8, *sizes(16, 512)), 'n': (8, *sizes(16, 512))},
         lengths=(1, 3),
         build=_dense_model,
     ),

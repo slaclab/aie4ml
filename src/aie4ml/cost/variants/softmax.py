@@ -68,7 +68,7 @@ SOFTMAX = CostDescriptor(
         choices={'out_bits': (8, 16)},
         # rows and columns in the steps the kernels take them (a microtile, a vector): each pass's loop class is
         # sampled at many trip counts; HCCS's one parameter set sums 64 columns at most
-        shape={'rows': tuple(range(8, 129, 8)), 'cols': tuple(range(16, 257, 8))},
+        shape={'rows': (1, 2, 4, *range(8, 129, 8)), 'cols': tuple(range(8, 257, 8))},
         lengths=(1,),
         build=_softmax_model,
     ),

@@ -67,7 +67,7 @@ MATMUL = CostDescriptor(
     ),
     space=CalibrationSpace(
         choices={'lhs_unsigned': (False, True), 'transpose_rhs': (False, True)},
-        shape={'rows': sizes(8, 512), 'k': sizes(8, 512), 'n': sizes(8, 512)},
+        shape={'rows': (1, 2, 4, *sizes(8, 512)), 'k': sizes(8, 512), 'n': sizes(8, 512)},
         lengths=(1, 3),
         build=_matmul_model,
     ),

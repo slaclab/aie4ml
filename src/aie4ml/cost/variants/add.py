@@ -51,7 +51,7 @@ ADD = CostDescriptor(
     ),
     space=CalibrationSpace(
         choices={'relu': (False, True)},
-        shape={'rows': (8, 16, 32, 64, 128), 'cols': (16, 32, 64, 128, 256)},
+        shape={'rows': (1, 2, 4, 8, 16, 32, 64, 128), 'cols': (8, 16, 32, 64, 128, 256)},
         lengths=(1,),
         build=_add_model,
     ),

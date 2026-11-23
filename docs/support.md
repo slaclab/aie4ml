@@ -20,6 +20,11 @@ tile two more) (`AIEConfig`):
   (default: the whole array). `'performance'`, its former name, still selects it.
 - `Optimize: 'latency'` takes the lowest latency (first inference), then the lowest interval, likewise.
 
+`'latency'` and `'throughput'` then trade: over the fastest design found, the search takes one whose latency is at
+most 5% higher where its interval is at least 5% lower and saves at least twice the share of latency it spends (in
+`'throughput'`, the two swapped), the one saving most for what it spends. It weighs the designs it placed already and
+builds more only within `SearchBuilds`. The lowering prints the trade it made; `Tradeoff: False` keeps the fastest.
+
 All rank designs by a rough, relative estimate of cycles, not a timing model: each kernel's multiply-accumulates or loads,
 plus each hand-over's bytes (none where two kernels share a buffer, twice through a memory tile).
 

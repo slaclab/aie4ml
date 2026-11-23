@@ -14,7 +14,7 @@ from aie4ml.op_impls import get_family_resolver_registry
 from aie4ml.op_impls.families.conv2d.conv2d import Conv2dOpImplVariant
 from aie4ml.passes import choose_parallelism, placement
 from aie4ml.passes.base import run_aie_passes
-from aie4ml.passes.ranking import MODES
+from aie4ml.passes.ranking import MODES, UNTAKEN, Trade
 from aie4ml.passes.resolve import logical_values, resolve_instance
 from aie4ml.passes.transport.collect import TransportCollector
 from aie4ml.passes.transport.legality import direct_pairing
@@ -282,6 +282,80 @@ def test_designs_refused_once_built_take_no_build_but_stop_at_the_refusal_limit(
     assert (shared.built, shared.refused, search.designs) == (0, 2, [(3,)])
 
 
+def _design(latency, interval, tiles=10):
+    return choose_parallelism._Design(memtile=0, tiles=tiles, reserved=0, interval=interval, latency=latency, copies=0)
+
+
+class _Ranked:
+    """A 'latency' search (`choose_parallelism._Search`) over `designs`, ranked as the search ranks them, and under a
+    trade only those it may take, whose builds place a design as `placed_as` has it, else as its bound."""
+
+    builds = refusal_limit = 10
+    mode = 'latency'
+    rank = choose_parallelism._Search.rank
+
+    def __init__(self, shared, designs, placed_as=None):
+        self.shared, self.designs, self.placed_as, self.trade = shared, list(designs), placed_as or {}, None
+
+    def bound(self):
+        left = [design for design in self.designs if self.trade is None or self.rank(design) < UNTAKEN]
+        return min(((design, {}) for design in left), key=lambda found: self.rank(found[0]), default=None)
+
+    def fresh(self, found):
+        return found is None or found[0] in self.designs
+
+    def build(self, design, picks, best):
+        self.designs.remove(design)
+        self.shared.built += 1
+        placed = self.placed_as.get(design, design)
+        self.shared.placed.append((self, placed, 'built'))
+        return placed, 'built'
+
+
+def _fastest_and_traded(search):
+    """The fastest design of `search` (`_best_buildable`), then what the trade over it takes (`_traded`)."""
+    fastest = choose_parallelism._best_buildable([search])
+    return fastest[1], choose_parallelism._traded([search], fastest)[1]
+
+
+def test_a_trade_spends_a_little_latency_for_at_least_twice_the_share_of_interval():
+    trade = Trade.of('latency', {'latency': 1000, 'interval': 1000})
+
+    def rank(latency, interval, tiles=10):
+        return trade.rank({'latency': latency, 'interval': interval, 'memtile': 0, 'copies': 0, 'tiles': tiles})
+
+    assert rank(1020, 900) < UNTAKEN  # +2% latency for -10% interval
+    assert rank(1050, 900) < UNTAKEN  # at TRADE_SPAN and twice the share, exactly
+    assert rank(1000, 1000) == rank(1010, 960) == rank(1040, 930) == rank(1060, 800) == UNTAKEN
+    assert rank(1020, 850) < rank(1020, 900) < rank(1020, 900, tiles=20)  # the most saved, then the fewest tiles
+    mirrored = Trade.of('throughput', {'latency': 1000, 'interval': 1000})
+    assert mirrored.rank({'latency': 900, 'interval': 1020, 'memtile': 0, 'copies': 0, 'tiles': 10}) < UNTAKEN
+
+
+def test_a_trade_builds_the_design_the_fastest_outranked():
+    """A design a latency step slower than the fastest, but saving 15% of its interval, is not built while the fastest
+    ranks better; the trade then builds it, within the builds left."""
+    fastest, slower = _design(1045, 1000), _design(1080, 850)
+    shared = SimpleNamespace(built=0, refused=0, doubts=[], placed=[], outranked=[])
+    assert _fastest_and_traded(_Ranked(shared, [fastest, slower])) == (fastest, slower) and shared.built == 2
+
+
+def test_a_trade_takes_a_design_placed_while_finding_the_fastest_without_a_build():
+    """A design whose bound ranked first placed slower than the fastest: the trade takes it as placed, building none."""
+    first, fastest = _design(1000, 800), _design(1045, 1000)
+    shared = SimpleNamespace(built=0, refused=0, doubts=[], placed=[], outranked=[])
+    search = _Ranked(shared, [first, fastest], placed_as={first: _design(1080, 850)})
+    assert _fastest_and_traded(search) == (fastest, _design(1080, 850)) and shared.built == 2
+
+
+def test_a_trade_saving_too_little_keeps_the_fastest_and_the_switch_is_a_bool(tmp_path):
+    fastest, slower = _design(1045, 1000), _design(1080, 960)
+    shared = SimpleNamespace(built=0, refused=0, doubts=[], placed=[], outranked=[])
+    assert _fastest_and_traded(_Ranked(shared, [fastest, slower])) == (fastest, fastest)
+    with pytest.raises(ValueError, match='Tradeoff'):
+        lower(_dense_model(), tmp_path, part=PART, aie_config={'Optimize': 'latency', 'Tradeoff': 'yes'})
+
+
 def test_a_search_that_builds_nothing_says_whether_it_hit_a_limit(tmp_path, monkeypatch):
     def refuse(self, model_or_ctx):
         raise placement.PlacementInfeasibleError('no placement')
@@ -395,6 +469,7 @@ def test_latency_mode_ranks_latency_before_interval():
     soon = choose_parallelism._Design(0, 8, 0, 2000, 5000, 0)
     steady = choose_parallelism._Design(0, 8, 0, 1000, 9000, 0)
     search = object.__new__(choose_parallelism._Search)
+    search.trade = None
     for mode, best in (('latency', soon), ('throughput', steady)):
         search.mode = mode
         assert min((soon, steady), key=search.rank) is best
@@ -404,6 +479,7 @@ def test_of_designs_alike_the_one_sharing_the_most_buffers_ranks_best():
     shared = choose_parallelism._Design(0, 8, 0, 1000, 5000, 0)
     copied = choose_parallelism._Design(0, 8, 0, 1000, 5000, 2)  # two hand-overs a DMA copies
     search = object.__new__(choose_parallelism._Search)
+    search.trade = None
     for mode in MODES:
         search.mode = mode
         assert search.rank(shared) < search.rank(copied)

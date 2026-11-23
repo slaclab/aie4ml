@@ -58,7 +58,7 @@ from .placement import (
     pair_offsets,
     share_offsets,
 )
-from .ranking import PLACED, RANKING, optimize_mode, rank, solve_ranked, to_beat
+from .ranking import PLACED, RANKING, TRADED, UNTAKEN, Trade, optimize_mode, rank, solve_ranked, to_beat
 from .resolve import convert_inputs, logical_values, output_contracts, resolve_instance
 from .shared_buffer import static_problem
 from .transport.classify import classify_connection, direct_unit, gathers
@@ -298,6 +298,15 @@ def _reserved_tiles(inst, shared_ports: set) -> int:
     return min(counts)
 
 
+def _trades(ctx, mode: str) -> bool:
+    """Whether the search trades over the fastest design (`ranking.Trade`): in 'latency' and 'throughput' mode, unless
+    AIEConfig Tradeoff is False."""
+    tradeoff = ctx.aie_config.get('Tradeoff', True)
+    if not isinstance(tradeoff, bool):
+        raise ValueError(f'AIEConfig Tradeoff={tradeoff!r} must be True or False.')
+    return tradeoff and mode != 'resource'
+
+
 def _refuse_unfused(ctx) -> None:
     """An op no family implements (an activation its producer does not fuse) runs nowhere: refused by name."""
     registry = get_family_resolver_registry()
@@ -358,6 +367,7 @@ class ChooseParallelism(AIEPass):
 
         ctx = get_backend_context(model_or_ctx)
         mode = optimize_mode(ctx)
+        trades = _trades(ctx, mode)
         device = ctx.device
         max_tiles = int(
             ctx.aie_config.get('MaxTiles', (device.columns - device.column_start) * (device.rows - device.row_start))
@@ -400,7 +410,9 @@ class ChooseParallelism(AIEPass):
             lines = [str(first), *(f'With {", ".join(rewrites)}: {failure}' for rewrites, failure in rest)]
             raise type(first)('\n'.join(lines)) from first
         # the plain graph's on a tie, its searches first
-        search, design, built = _best_buildable([search for _, _, searches in searched for search in searches])
+        every = [search for _, _, searches in searched for search in searches]
+        fastest = _best_buildable(every)
+        search, design, built = _traded(every, fastest) if trades else fastest
         graph, rewrites = next((graph, rewrites) for graph, rewrites, _ in searched if graph is search.ctx)
         if graph is not ctx:
             ctx.ir.plain, ctx.ir.logical = ctx.ir.logical, graph.ir.logical
@@ -412,6 +424,14 @@ class ChooseParallelism(AIEPass):
             f'{"" if not doubts else ", not proven the best: " + doubts[0]}.',
             flush=True,
         )
+        traded = None  # by criterion, the fastest design's cycles and the design's, where a trade took it
+        if design is not fastest[1]:
+            traded = {name: [int(getattr(fastest[1], name)), int(getattr(design, name))] for name in PLACED[:2]}
+            change = ', '.join(f'{name} {to / was - 1:+.1%}' for name, (was, to) in traded.items())
+            print(
+                f'[aie4ml] Traded over the fastest design: {change} (AIEConfig Tradeoff=False keeps the fastest).',
+                flush=True,
+            )
         ctx.ir.optimizer = {
             'mode': mode,
             'max_tiles': max_tiles,
@@ -421,6 +441,7 @@ class ChooseParallelism(AIEPass):
             'rewrites': list(rewrites),
             'proven': not doubts,
             'doubts': doubts,
+            'traded': traded,
         }
         schedule = search.schedule(design)
         for node in ctx.ir.logical:
@@ -447,11 +468,15 @@ class _Shared:
     contracts: Dict[int, Dict[str, Any]] = field(default_factory=dict)
     signatures: Dict[Tuple[int, str], str] = field(default_factory=dict)
     refusals: Dict[str, Dict[str, int]] = field(default_factory=lambda: defaultdict(lambda: defaultdict(int)))
-    # what the designs built or outranked are alike in (`_keys` of `_Alternative.alike`), and what placement sees of
-    # those it refused (`_keys` of `_Placed`): no design ranking no better than one of the first (`_ranks_no_better`),
-    # or alike in all of the second, is built, whichever microtile height its search is of
+    # what the designs placed and those outranked are alike in (`_keys` of `_Alternative.alike`), and what placement
+    # sees of those it refused (`_keys` of `_Placed`): no design ranking no better than one of the first two
+    # (`_ranks_no_better`), or alike in all of the third, is built, whichever microtile height its search is of. A
+    # design costing no less than one placed places no better by any ranking; one outranked, only by the ranking it
+    # lost by.
     cut: List[Dict[str, tuple]] = field(default_factory=list)
+    outranked: List[Dict[str, tuple]] = field(default_factory=list)
     unplaced: List[Dict[str, tuple]] = field(default_factory=list)
+    placed: List[tuple] = field(default_factory=list)  # every design placed: (search, design as placed, its context)
     unbuilt: Dict[str, int] = field(default_factory=lambda: defaultdict(int))  # the designs not built, by why
     doubts: List[str] = field(default_factory=list)  # why the design found may not be the best there is
     built: int = 0  # designs built, by the searches of every block height (AIEConfig SearchBuilds)
@@ -474,6 +499,7 @@ class _Search:
         self.refusal_limit = int(ctx.aie_config.get('SearchRefusals', 64))
         if self.refusal_limit < 1:
             raise ValueError(f'AIEConfig SearchRefusals={self.refusal_limit} must be positive.')
+        self.trade: Optional[Trade] = None  # the trade it searches over the fastest design found (`_traded`)
         device = ctx.device
         self.costs = costs(device)  # the cycles designs are ranked by
         # the tiles kernels and their buffers may take: the placement region, and the column west and row south of
@@ -1078,6 +1104,15 @@ class _Search:
         }
         model.Add(criteria['tiles'][0] <= self.max_tiles)
         model.Add(criteria['tiles'][0] + total(lambda alt: alt.reserved) <= self.room)
+        order = RANKING[self.mode]
+        if self.trade is not None:  # only the designs the trade may take, by its rank (`Trade.rank`)
+            trade, order = self.trade, TRADED
+            spent, gained = criteria[trade.spent][0], criteria[trade.gained][0]
+            most_spent, most_gained, most_score = trade.limits()
+            model.Add(spent <= most_spent)
+            model.Add(gained <= most_gained)
+            model.Add(trade.score(spent, gained) <= most_score)
+            criteria['trade'] = (trade.score(spent, gained), most_score)
         for groups in cuts:
             literals = [
                 x[name][index] if tensor is None else y[name][index[0]][tensor][index[1]]
@@ -1094,7 +1129,7 @@ class _Search:
             *(literal for literals in x.values() for literal in literals),
             *(literal for name in alternatives for _, _, literal in arrivals(name)),
         ]
-        found, proven = solve_ranked(model, solver, criteria, RANKING[self.mode], decisions)
+        found, proven = solve_ranked(model, solver, criteria, order, decisions)
         if found is None and proven:
             return None
         if found is None:
@@ -1149,7 +1184,10 @@ class _Search:
     # -- the best design the pipeline builds --------------------------------------------------------
 
     def rank(self, design: _Design) -> tuple:
-        """The design's rank by the mode's criteria (`RANKING`): the lower, the better."""
+        """The design's rank by the mode's criteria (`RANKING`), or by the trade it searches (`Trade.rank`): the
+        lower, the better."""
+        if self.trade is not None:
+            return self.trade.rank({name: getattr(design, name) for name in PLACED + ('memtile', 'tiles')})
         order = RANKING[self.mode]
         return rank({name: getattr(design, name) for name, _ in order}, order)
 
@@ -1159,7 +1197,7 @@ class _Search:
         alternatives, shared = self.alternatives, self.shared
         cuts = [
             *self.cuts,
-            *(_groups(alternatives, keys, _alike, _no_better) for keys in shared.cut),
+            *(_groups(alternatives, keys, _alike, _no_better) for keys in (*shared.cut, *shared.outranked)),
             *(_groups(alternatives, keys, _placed) for keys in shared.unplaced),
         ]
         picks = self._solve(alternatives, cuts)
@@ -1171,8 +1209,9 @@ class _Search:
         if found is None:
             return True
         _, picks = found
-        return not any(_ranks_no_better(_keys(self.alternatives, picks, _alike), cut) for cut in self.shared.cut) and (
-            _keys(self.alternatives, picks, _placed) not in self.shared.unplaced
+        shared, alike = self.shared, _keys(self.alternatives, picks, _alike)
+        return not any(_ranks_no_better(alike, cut) for cut in (*shared.cut, *shared.outranked)) and (
+            _keys(self.alternatives, picks, _placed) not in shared.unplaced
         )
 
     def build(self, bound: _Design, picks: Dict[str, tuple], best: Optional[tuple]) -> Optional[Tuple[_Design, Any]]:
@@ -1192,7 +1231,7 @@ class _Search:
             return None
         shared.built += 1
         if isinstance(built, PlacementOutranked):  # no better than the best, nor is any design ranking no better
-            shared.cut.append(_keys(alternatives, picks, _alike))
+            shared.outranked.append(_keys(alternatives, picks, _alike))
             if not built.proven:
                 shared.doubts.append('a design was not shown to beat the best within AIEConfig PlacerTime')
             return None
@@ -1204,7 +1243,9 @@ class _Search:
             return None
         # every design placed alike in each layer and costing no less places no better than this one
         shared.cut.append(_keys(alternatives, picks, _alike))
-        return self._as_placed(bound, built), built
+        placed = self._as_placed(bound, built)
+        shared.placed.append((self, placed, built))
+        return placed, built
 
     def refused(self) -> ConfigRefused:
         """Why no design was built, where no search of the pass built one."""
@@ -1265,7 +1306,9 @@ class _Search:
             node.schedule = schedule.get(node.name, {})
         # the design's bound on what placement decides, which a placement reaching it is proven the best by
         bound, beat = {name: getattr(design, name) for name in PLACED}, None
-        if best is not None:  # what its placement must rank to beat the best, which spares ranking one that cannot
+        # what its placement must rank to beat the best, which spares ranking one that cannot; placement ranks by the
+        # mode's ranking, so a trade's best (`Trade.rank`) spares none
+        if best is not None and self.trade is None:
             order = RANKING[self.mode]
             beat = to_beat({name: getattr(design, name) for name, _ in order}, order, best)
         rest = DEFAULT_PIPELINE[DEFAULT_PIPELINE.index(ChooseParallelism) + 1 :]
@@ -1291,9 +1334,10 @@ class _Search:
         return '\n'.join(lines)
 
 
-def _best_buildable(searches: List[_Search]) -> Tuple[_Search, _Design, Any]:
-    """The best-ranked design the rest of the pipeline builds, of any of `searches`: its search, the design as placed
-    (`_Search._as_placed`) and the context it was built in. Designs are built in the order of their bounds, whichever
+def _best_buildable(searches: List[_Search], best: Optional[tuple] = None) -> Tuple[_Search, _Design, Any]:
+    """The best-ranked design the rest of the pipeline builds, of any of `searches`, or `best` where none ranks better:
+    its search, the design as placed (`_Search._as_placed`) and the context it was built in. Designs are built in the
+    order of their bounds, whichever
     search -- of a block height, of a graph -- they are of, until the next ranks no better than the best built, which
     no design left can then beat; the searches of a graph that built AIEConfig SearchBuilds designs, or had AIEConfig
     SearchRefusals refused once built, build no more.
@@ -1305,7 +1349,7 @@ def _best_buildable(searches: List[_Search]) -> Tuple[_Search, _Design, Any]:
     left: Dict[_Search, Optional[tuple]] = {}  # by search: its best design left (`_Search.bound`), not built yet
     floors: Dict[_Search, tuple] = {}  # by search: the rank of its last solve's design
     nothing = (math.inf,)  # the rank of no design, past every design's
-    best, limit = None, None
+    limit = None
     while searches:
         search = next((search for search in searches if search not in floors), None)  # bounded by no solve yet
         if search is None:
@@ -1342,6 +1386,21 @@ def _best_buildable(searches: List[_Search]) -> Tuple[_Search, _Design, Any]:
     if best is not None:
         return best
     raise limit if limit is not None else searches[0].refused()
+
+
+def _traded(searches: List[_Search], fastest: Tuple[_Search, _Design, Any]) -> Tuple[_Search, _Design, Any]:
+    """The design a trade (`ranking.Trade`) takes over `fastest`, the best of `searches` by the mode's ranking, as
+    `_best_buildable` gives it; `fastest` where it takes none. Of the designs placed already, then of those built in
+    the order of their bounds by the trade, within the builds left; a cut by a design outranked holds only for the
+    ranking it lost by."""
+    trade = Trade.of(searches[0].mode, {name: getattr(fastest[1], name) for name in PLACED})
+    shareds = list({id(search.shared): search.shared for search in searches}.values())
+    for search in searches:
+        search.trade = trade
+    for shared in shareds:
+        shared.outranked.clear()
+    taken = min((found for shared in shareds for found in shared.placed), key=lambda found: found[0].rank(found[1]))
+    return _best_buildable(searches, taken if taken[0].rank(taken[1]) < UNTAKEN else fastest)
 
 
 def _program(alternatives: Dict[str, List[_Alternative]]) -> Dict[str, list]:

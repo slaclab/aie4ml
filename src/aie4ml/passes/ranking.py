@@ -4,12 +4,14 @@ designs by it, and placement ranks a design's placements by it, so the two agree
 'throughput' takes the lowest interval, then latency -- each to within INTERVAL_TOLERANCE, which the estimate cannot
 tell apart -- then the fewest memory-tile legs, hand-overs copied by a DMA rather than shared, and tiles; 'latency'
 the lowest latency, then interval, likewise; 'resource' the fewest tiles, then memory-tile legs and copies, then the
-lowest latency.
+lowest latency. 'latency' and 'throughput' then trade (`Trade`): a design a little slower by the mode's first criterion
+is taken over the fastest where it saves at least twice as much of the other.
 """
 
 from __future__ import annotations
 
 import math
+from fractions import Fraction
 from typing import Any, Dict, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from .cpsat import cp_model
@@ -54,6 +56,13 @@ ALIASES = {'performance': 'throughput'}  # the mode's former name
 INTERVAL_TOLERANCE = 0.1  # cycle estimates this close the search cannot tell apart
 # The largest weight one solve ranks several criteria by at once (`solve_ranked`): beyond it, they take a solve each.
 MAX_WEIGHT = 10**9
+# A trade (`Trade`) spends at most TRADE_SPAN of the fastest design's latency ('latency' mode; interval in
+# 'throughput') and saves at least TRADE_GAIN of its interval (latency), less saved being within the estimate's noise.
+TRADE_SPAN = Fraction(1, 20)
+TRADE_GAIN = Fraction(1, 20)
+# what the designs a trade takes rank by: the trade (`Trade.score`), then as the modes break their ties
+TRADED = (('trade', False), ('memtile', False), ('copies', False), ('tiles', False))
+UNTAKEN = (1,)  # the rank of a design a trade does not take (`Trade.rank`): past every one it takes
 
 
 def optimize_mode(ctx) -> str:
@@ -73,6 +82,40 @@ def step(cycles: int) -> int:
 def rank(values: Mapping[str, int], order: Sequence[Tuple[str, bool]]) -> tuple:
     """`values` ranked by `order` (`RANKING`): the lower, the better."""
     return tuple(step(values[name]) if stepped else values[name] for name, stepped in order)
+
+
+class Trade(NamedTuple):
+    """The designs a 'latency' or 'throughput' search takes over the fastest it found: of the criterion the mode ranks
+    first (`spent`) at most TRADE_SPAN more than the fastest's, of the other (`gained`) at least TRADE_GAIN less, and
+    saving a share of the other at least twice the share they spend; `base` is the fastest's spent and gained."""
+
+    spent: str
+    gained: str
+    base: Tuple[int, int]
+
+    @classmethod
+    def of(cls, mode: str, fastest: Mapping[str, int]) -> 'Trade':
+        spent, gained = ('latency', 'interval') if mode == 'latency' else ('interval', 'latency')
+        return cls(spent, gained, (int(fastest[spent]), int(fastest[gained])))
+
+    def score(self, spent: Any, gained: Any) -> Any:
+        """2 G spent + S gained, the fastest's S spent and G gained: at most 3 S G where a design saves a share of G at
+        least twice the share of S it spends. Of cycles or of solver expressions."""
+        s, g = self.base
+        return 2 * g * spent + s * gained
+
+    def limits(self) -> Tuple[int, int, int]:
+        """The most spent, gained and `score` of a design the trade takes."""
+        s, g = self.base
+        return math.floor((1 + TRADE_SPAN) * s), math.floor((1 - TRADE_GAIN) * g), 3 * s * g
+
+    def rank(self, values: Mapping[str, int]) -> tuple:
+        """`values` ranked by `TRADED`, after every design the trade takes where it takes none."""
+        spent, gained = values[self.spent], values[self.gained]
+        most_spent, most_gained, most_score = self.limits()
+        if spent > most_spent or gained > most_gained or self.score(spent, gained) > most_score:
+            return UNTAKEN
+        return (0, *rank({**values, 'trade': self.score(spent, gained)}, TRADED))
 
 
 def to_beat(values: Mapping[str, int], order: Sequence[Tuple[str, bool]], best: tuple) -> Tuple[tuple, bool]:

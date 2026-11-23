@@ -39,6 +39,21 @@ def test_calibration_picks_legal_points_inside_the_region_and_holds_validation_p
     assert {(4, 48, 32), (8, 192, 32)} <= set(fit)  # the region's corners come first
 
 
+def test_a_design_that_failed_to_build_is_picked_no_more(tmp_path):
+    """Its class's next sample is the farthest point left: the failed one, picked again, would take every later
+    round's sample of its class."""
+    space = dataclasses.replace(DESCRIPTORS['add'].space, shape={'rows': (8, 16, 32, 64), 'cols': (8,)})
+    variant = next(v for v in get_op_impl_registry().candidates('add') if v.variant_id == 'add.v1')
+    plan = Plan(space, variant, 'xc2ve3858-ssva2112-2mp-e-s', 'C', {}, tmp_path, jobs=1)
+    rows = (8, 16, 32, 64)
+    plan.surveyed[('g', 1)] = [{'name': f'r{r}', 'point': {'rows': r, 'cols': 8}, 'features': {}} for r in rows]
+    plan.extend('g', 1, fit=1, validate=0, least=True)
+    assert [d['name'] for d in plan.designs()] == ['r64', 'r8']  # fit, then the least
+    plan.drop({'r64'})
+    plan.extend('g', 1, fit=1, validate=0, least=False)
+    assert [d['name'] for d in plan.designs()] == ['r32', 'r8']
+
+
 def test_calibration_finds_every_group_a_shape_selects(tmp_path):
     """One choice reaches several code groups: a Dense kernel takes four row blocks a step where its rows align to
     them (64 on AIE-MLv2), two where they do not (16)."""

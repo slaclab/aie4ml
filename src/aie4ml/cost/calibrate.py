@@ -343,6 +343,7 @@ class Plan:
         self.choices: Dict[str, Dict[str, Any]] = {}  # group -> the choices that reach it
         self.picked: Dict[Tuple[str, int], Dict[str, List[Dict]]] = {}  # (group, length) -> use -> designs
         self.surveyed: Dict[Tuple[str, int], List[Dict]] = {}  # (group, length) -> its legal designs (`survey`)
+        self.failed: set = set()  # designs that failed to build, never picked again
 
     def survey(self, only: Dict[str, Any]) -> None:
         """Lower every choice making `only`'s at every lattice point and chain length, and keep, per code group and
@@ -393,7 +394,7 @@ class Plan:
         for kind, count in (('fit', fit), ('validate', validate)):
             for _ in range(count):
                 taken = [d for designs in picked.values() for d in designs]
-                names = {d['name'] for d in taken}
+                names = {d['name'] for d in taken} | self.failed
                 candidates = [d for d in inside if d['name'] not in names]
                 if not candidates:
                     return
@@ -406,7 +407,8 @@ class Plan:
         return self.space.build(design['name'], {**design['choice'], **design['point']}, design['length'], self.variant)
 
     def drop(self, names: set) -> None:
-        """Forget designs that failed to build."""
+        """Forget designs that failed to build, and pick them no more."""
+        self.failed |= names
         for picked in self.picked.values():
             for use, designs in picked.items():
                 picked[use] = [d for d in designs if d['name'] not in names]
@@ -724,6 +726,9 @@ def _build(
                     }
                     for k in design['kernels']
                 }
+                failed.add(design['name'])
+            except UNBUILT:  # lowering, placing it, refuses what it surveyed: no evidence of its kernels
+                found = {}
                 failed.add(design['name'])
             evidence.add(found)
             outcome = 'failed' if design['name'] in failed else f'{len(found)} kernels'

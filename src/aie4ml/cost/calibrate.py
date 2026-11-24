@@ -757,7 +757,21 @@ def _batch(plan: Plan, designs: List[Dict], threads: int, checked: FrozenSet) ->
 
 
 def _measure(job, out: Path) -> Dict[str, Dict]:
-    """Build one design -- compiled, and simulated if asked -- and read each kernel's schedule and cycles."""
+    """Build one design -- compiled, and simulated if asked -- and read each kernel's schedule and cycles. Only a
+    simulated project is kept, read again; a failed build's error is all the evidence it gives."""
+    name, simulate = job[0], job[4]
+    try:
+        found = _kernels(job, out)
+    except BaseException:
+        shutil.rmtree(out / name, ignore_errors=True)
+        raise
+    if not simulate:
+        shutil.rmtree(out / name)
+    return found
+
+
+def _kernels(job, out: Path) -> Dict[str, Dict]:
+    """Each kernel's schedule and cycles, its design built in out/<name>."""
     name, model, directives, feeds, simulate, threads, part, checked = job
     warnings.filterwarnings('ignore')
     shutil.rmtree(out / name, ignore_errors=True)
@@ -803,8 +817,6 @@ def _measure(job, out: Path) -> Dict[str, Dict]:
             'wrapper': wrapper,
             'cycles': cycles,
         }
-    if not simulate:  # its kernels are evidence now; only simulated projects are read again
-        shutil.rmtree(project)
     return found
 
 

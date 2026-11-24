@@ -3,6 +3,7 @@ from __future__ import annotations
 import dataclasses
 import json
 
+import pytest
 from aie4ml.cost.calibrate import Plan
 from aie4ml.cost.listing import CHECKED
 from aie4ml.cost.variants import DESCRIPTORS
@@ -109,6 +110,25 @@ def test_a_design_vitis_fails_to_build_is_refused_once_and_calibration_goes_on(t
     assert calibrate._build(plan, plan.designs(), calibrate.Evidence(evidence.path), 1, False, CHECKED) == failed
     plan.drop(failed)
     assert plan.designs() == []
+
+
+def test_only_a_simulated_designs_project_outlives_its_build(tmp_path, monkeypatch):
+    """A compiled design's project goes once its kernels are read, a failed build's with its error: only a simulated
+    one, read again, stays."""
+    from aie4ml.cost import calibrate
+
+    def build(job, out):
+        (out / job[0]).mkdir()
+        if job[0] == 'broken':
+            raise BuildFailed('Make target "all" failed')
+        return {}
+
+    monkeypatch.setattr(calibrate, '_kernels', build)
+    for name, simulate in (('compiled', False), ('simulated', True)):
+        assert calibrate._measure((name, None, None, None, simulate, 1, 'part', CHECKED), tmp_path) == {}
+    with pytest.raises(BuildFailed):
+        calibrate._measure(('broken', None, None, None, True, 1, 'part', CHECKED), tmp_path)
+    assert [p.name for p in tmp_path.iterdir()] == ['simulated']
 
 
 def _rebuilt(job, out):

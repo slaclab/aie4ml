@@ -14,7 +14,7 @@ dense_base<ConfigT>::dense_base() {
         ConfigT::OUT_FEAT_SLICE * ConfigT::IN_FEAT_SLICE * sizeof(weight_t) <= ConfigT::BANK_BYTES,
         "Weight size per tile must not exceed one device memory bank");
   static_assert(
-        ConfigT::IN_FEAT_SLICE % (2 * ConfigT::N) == 0,
+        ConfigT::IN_FEAT_SLICE % (2 * ConfigT::K) == 0,
         "IN_FEAT_SLICE must be divisible by 2*K");
   static_assert(
         ConfigT::OUT_FEAT_SLICE % (2 * ConfigT::N) == 0,

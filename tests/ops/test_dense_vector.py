@@ -141,6 +141,52 @@ def test_mlv2_four_row_blocks_match_onnx(tmp_path):
     )
 
 
+NARROW_K = {'microtiling': {'microtile_m': 4, 'microtile_k': 4, 'microtile_n': 8}}
+
+
+def _narrow_k(rows=(1, 4)):
+    """Per row count, int16 Dense ops `a<rows>` (40 -> 48, a ReLU) then `b<rows>` (48 -> 16, in a chain of two, int8
+    out): at K=4 under N=8 their input slices, 40 and 24, are multiples of 2K but not of 2N."""
+    rng = np.random.default_rng(5)
+    inits, nodes, inputs, outputs = [*_qparams('x', 10, TensorProto.INT16)], [], [], []
+    for r in rows:
+        inputs.append((f'x{r}_q', TensorProto.INT16, [r, 40]))
+        nodes.append(helper.make_node('DequantizeLinear', [f'x{r}_q', 'x_scale', 'x_zp'], [f'x{r}']))
+        src = f'x{r}'
+        for name, (k, n), out in ((f'a{r}', (40, 48), (10, TensorProto.INT16)), (f'b{r}', (48, 16), (4,))):
+            inits += [numpy_helper.from_array(rng.integers(-8, 8, size=(k, n), dtype=np.int16), f'{name}_w_q')]
+            inits += [*_qparams(f'{name}_w', 6, TensorProto.INT16), *_qparams(f'{name}o', *out)]
+            nodes.append(
+                helper.make_node('DequantizeLinear', [f'{name}_w_q', f'{name}_w_scale', f'{name}_w_zp'], [f'{name}_w'])
+            )
+            nodes.append(helper.make_node('MatMul', [src, f'{name}_w'], [f'{name}_mm'], name=name))
+            pre_q = f'{name}_mm'
+            if name[0] == 'a':
+                nodes.append(helper.make_node('Relu', [pre_q], [f'{name}_relu'], name=f'{name}_relu'))
+                pre_q = f'{name}_relu'
+            src = f'y{r}' if name[0] == 'b' else f'{name}_out'
+            qdq(nodes, pre_q, src, f'{name}o')
+        outputs.append((f'y{r}', TensorProto.FLOAT, [r, 16]))
+    return make_model('dense_narrow_k', nodes=nodes, inputs=inputs, outputs=outputs, initializers=inits, opset=21)
+
+
+@pytest.mark.requires_vitis
+@pytest.mark.parametrize('part', [PART, MLV2_PART], ids=['aie-ml', 'aie-mlv2'])
+def test_an_input_slice_of_whole_k_step_pairs_matches_onnx_where_k_is_under_n(tmp_path, part):
+    """The vector and two-row kernels take any slice of whole pairs of K steps, though N is wider (AIE1 has no such
+    microtile for a precision its Dense takes)."""
+    chain = {'parallelism': {'cas_num': 1, 'cas_length': 2}}
+    directives = {op: NARROW_K for op in ('a1', 'a4')} | {op: {**NARROW_K, **chain} for op in ('b1', 'b4')}
+    ctx = lower(_narrow_k(), tmp_path / 'lowered', directives, part=part)
+    tiles = {(c.microtiling.microtile_k, c.microtiling.microtile_n) for c in (i.config for i in ctx.ir.execution)}
+    assert tiles == {(4, 8)}
+    rng = np.random.default_rng(3)
+    feeds = {f'x{r}_q': rng.integers(-2048, 2048, size=(2, r, 40), dtype=np.int16) for r in (1, 4)}
+    assert_x86_matches_onnx(
+        _narrow_k(), feeds, directives, tmp_path, frac=4, max_code_diff=0, part=part, iterations=2, per_iteration=True
+    )
+
+
 @pytest.mark.requires_vitis
 @pytest.mark.parametrize('part', PARTS.values(), ids=PARTS.keys())
 def test_the_trace_times_each_op_on_every_generation(tmp_path, part):

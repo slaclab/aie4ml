@@ -131,6 +131,42 @@ def test_only_a_simulated_designs_project_outlives_its_build(tmp_path, monkeypat
     assert [p.name for p in tmp_path.iterdir()] == ['simulated']
 
 
+def test_a_variant_stopped_mid_calibration_keeps_its_last_rounds_fit(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from aie4ml.cost import calibrate
+
+    space = dataclasses.replace(
+        DESCRIPTORS['dense'].space,
+        choices={
+            'act_bits': (8,),
+            'weight_bits': (8,),
+            'out_bits': (8,),
+            'bias': (True,),
+            'relu': (True,),
+            'pool': (0,),
+        },
+        shape={'rows': (4,), 'k': (48, 96), 'n': (32,)},
+        lengths=(1,),
+    )
+    variant = next(v for v in get_op_impl_registry().candidates('dense') if v.variant_id == 'dense.b.r.v1')
+    plan = Plan(space, variant, 'xcvc1902-vsva2197-2mp-e-s', 'C', {}, tmp_path / 'designs', jobs=1)
+    plan.survey({})
+    (group,) = plan.choices
+    builds = iter([set(), set()])  # round 1's; round 2 is stopped
+
+    def build(*_):
+        return next(builds)
+
+    monkeypatch.setattr(calibrate, '_build', build)
+    monkeypatch.setattr(calibrate, '_gate', lambda *_: ({(group, 1): {None}}, {'missed'}, SimpleNamespace(models={})))
+    evidence = calibrate.Evidence(tmp_path / 'evidence.json')
+    with pytest.raises(StopIteration):
+        calibrate._calibrate_variant(plan, evidence, 1, 0.1, 6, CHECKED, tmp_path)
+    fit = json.loads((tmp_path / 'dense.b.r.v1.json').read_text())
+    assert fit == {'region': {}, 'records': [], 'excluded': ['missed']}
+
+
 def _rebuilt(job, out):
     """A build from changed sources: out/kernels.json's kernels, by design, compiled to the schedules it gives them;
     a simulated one marks its design and measures them anew."""

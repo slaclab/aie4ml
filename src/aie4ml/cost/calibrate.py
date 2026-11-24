@@ -186,6 +186,9 @@ def _calibrate_variant(
             f'{sum(map(len, sample.values()))}, over the {gate:.0%} gate: {len(missed)}',
             flush=True,
         )
+        fit = fitted / f'{variant_id}.partial'  # every round's: a run stopped later keeps it
+        fit.write_text(json.dumps({'region': plan.region, 'records': records, 'excluded': sorted(missed)}))
+        os.replace(fit, fitted / f'{variant_id}.json')
         if not sample or round_ == rounds - 1:
             break
         for (group, length), wanted in sample.items():
@@ -193,12 +196,8 @@ def _calibrate_variant(
                 plan.extend(group, length, GROW, VALIDATE // 2, least=False)
             for role, loop in wanted - {None}:
                 plan.extend(group, length, 2, 1, least=False, within=_in_class(proxy, role, loop))
-    excluded = sorted(missed)
-    for key in excluded:  # never estimated by the cost model: the analytic estimate times them
+    for key in sorted(missed):  # never estimated by the cost model: the analytic estimate times them
         print(f'  over the gate after {rounds} rounds, left out: {key}', flush=True)
-    (fitted / f'{variant_id}.json').write_text(
-        json.dumps({'region': plan.region, 'records': records, 'excluded': excluded})
-    )
 
 
 def _preflight(plans: List['Plan'], evidence: 'Evidence', jobs: int, threads: int, generation: str) -> FrozenSet:

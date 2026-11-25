@@ -5,14 +5,15 @@
 
 Run where Vitis is installed. Per variant it lowers every discrete choice of its op type's calibration space
 (aie4ml.cost.variants) at every shape point and chain length, finding the code groups they reach; per group and chain
-length it samples points far apart among those lowering accepts, inside the region, holding some out; compiles each
-kernel once while what it is compiled from stands (the evidence cache: its source, headers, options and parameter
-template; `Evidence.measured`), several designs to a compile; simulates a few for stalls, once while their kernels
-compile to the same schedule (`Evidence.add`); adds points where a loop class has no fit or its held-out kernels miss
-the `--gate`. Before any long build it checks the installed compiler's listings against the simulator. After the Dense
-variant it fits the target's boundary, cascade link and handoff setups through `estimate` on simulated single kernels,
-chains and the transport benchmarks (aie4ml.cost.transport); after every variant it writes the generation's artifact
-into the package (`ARTIFACTS`), so a run stopped early keeps the variants it finished.
+length it samples points far apart among those lowering accepts, inside the region, holding some out, and fits too on
+those an earlier run measured; compiles each kernel once while what it is compiled from stands (the evidence cache: its
+source, headers, options and parameter template; `Evidence.measured`), several designs to a compile; simulates a few for
+stalls, once while their kernels compile to the same schedule (`Evidence.add`); adds points where a loop class has no
+fit or its held-out kernels miss the `--gate`, and holds out kernels of classes no point is of until the fit carries to
+them. Before any long build it checks the installed compiler's listings against the simulator. After the Dense variant
+it fits the target's boundary, cascade link and handoff setups through `estimate` on simulated single kernels, chains
+and the transport benchmarks (aie4ml.cost.transport); after every variant it writes the generation's artifact into the
+package (`ARTIFACTS`), so a run stopped early keeps the variants it finished.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import dataclasses
+import hashlib
 import itertools
 import json
 import math
@@ -28,7 +30,7 @@ import shutil
 import signal
 import sys
 import warnings
-from collections import defaultdict
+from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from functools import lru_cache
 from pathlib import Path
@@ -57,6 +59,9 @@ from .variants.onnx_models import digest
 UNBUILT = (ConfigRefused, NotImplementedError, SearchLimit)
 ROLES = {word: role for descriptor in DESCRIPTORS.values() for word, role in descriptor.roles.items()}
 FIT, VALIDATE, GROW = 16, 4, 8  # points per group and chain length: first fit and validation, and more per round
+# Per group and chain length, unmeasured loop classes held out in a round, all passing the gate, before the rest stay
+# unmeasured: 30 passes bound the share that would miss under 10% (95%).
+PROBES = 30
 BATCH = 8  # compile-only designs a compile takes at once: 21 s a kernel, against 51 alone (AIE-MLv2)
 # Graph iterations simulated: their six output gaps hold whole periods of a pipeline whose outputs alternate every one,
 # two or three samples (ping-pong buffers), so their mean is the steady interval.
@@ -175,27 +180,32 @@ def _calibrate_variant(
     for length in plan.space.lengths:
         for group in plan.choices:
             plan.extend(group, length, FIT, VALIDATE, least=True)
+    plan.adopt(evidence)
     for round_ in range(rounds):
         plan.drop(_build(plan, plan.designs(), evidence, threads, False, checked))
         plan.drop(_build(plan, plan.stall_designs(evidence), evidence, threads, True, checked))
         records = plan.records(evidence)
-        sample, missed, proxy = _gate(records, plan, gate)
+        sample, probe, missed, proxy = _gate(records, plan, gate)
         print(
             f'{variant_id} round {round_ + 1}: {len(records)} kernels, '
             f'{sum(len(m["classes"]) for m in proxy.models.values())} loop classes fitted; to sample: '
-            f'{sum(map(len, sample.values()))}, over the {gate:.0%} gate: {len(missed)}',
+            f'{sum(map(len, sample.values()))}, to probe: {sum(map(len, probe.values()))}, '
+            f'over the {gate:.0%} gate: {len(missed)}',
             flush=True,
         )
         fit = fitted / f'{variant_id}.partial'  # every round's: a run stopped later keeps it
         fit.write_text(json.dumps({'region': plan.region, 'records': records, 'excluded': sorted(missed)}))
         os.replace(fit, fitted / f'{variant_id}.json')
-        if not sample or round_ == rounds - 1:
+        if not (sample or probe) or round_ == rounds - 1:
             break
         for (group, length), wanted in sample.items():
             if None in wanted:  # no fit of any class yet: points far apart
                 plan.extend(group, length, GROW, VALIDATE // 2, least=False)
             for role, loop in wanted - {None}:
                 plan.extend(group, length, 2, 1, least=False, within=_in_class(proxy, role, loop))
+        for (group, length), classes in probe.items():
+            for role, loop in classes:
+                plan.extend(group, length, 0, 1, least=False, within=_in_class(proxy, role, loop))
     for key in sorted(missed):  # never estimated by the cost model: the analytic estimate times them
         print(f'  over the gate after {rounds} rounds, left out: {key}', flush=True)
 
@@ -385,11 +395,7 @@ class Plan:
         picked = self.picked.setdefault((group, length), {'fit': [], 'validate': [], 'least': []})
         if least and legal:
             picked['least'].append(min(legal, key=lambda d: (sum(d['point'].values()), tuple(d['point'].values()))))
-        inside = [
-            d
-            for d in legal
-            if all(d['features'][n] >= least for n, least in self.region.items()) and (within is None or within(d))
-        ]
+        inside = [d for d in legal if _inside(d, self.region) and (within is None or within(d))]
         for kind, count in (('fit', fit), ('validate', validate)):
             for _ in range(count):
                 taken = [d for designs in picked.values() for d in designs]
@@ -398,6 +404,21 @@ class Plan:
                 if not candidates:
                     return
                 picked[kind].append(self._farthest(taken, candidates))
+
+    def adopt(self, evidence: 'Evidence') -> None:
+        """Fit also on every legal design inside the region the evidence measured and none picked: compiled by an
+        earlier run, it costs no build, and the held-out kernels still judge the fit."""
+        for (group, length), legal in self.surveyed.items():
+            picked = self.picked.setdefault((group, length), {'fit': [], 'validate': [], 'least': []})
+            taken = {d['name'] for designs in picked.values() for d in designs} | self.failed
+            picked['fit'] += [
+                d
+                for d in legal
+                if d['name'] not in taken
+                and _inside(d, self.region)
+                and evidence.has(d['kernels'], False)
+                and not evidence.refused(d)
+            ]
 
     def model(self, design: Dict):
         """A design's ONNX model, directives and simulation inputs."""
@@ -517,21 +538,27 @@ def _variant(variant_id: str):
 
 def _gate(records: List[Dict], plan: 'Plan', gate: float):
     """A fit on the non-validation kernels, and what it lacks: per group and chain length, the loop classes (role,
-    class) to sample -- a class whose validation kernel the fit misses by more than `gate` or cannot estimate, and a
-    class lowering reaches on the lattice that no calibrated kernel is of -- or None where a role has no fit yet; the
-    classes (`class_key`) a validation kernel finds over the gate. A kernel the listing reader cannot count (a call or
-    a branch on data in run) is no evidence either way, and a class of none but such kernels is sampled no more."""
+    class) to sample -- a class whose validation kernel the fit misses by more than `gate` or cannot estimate -- or
+    None where a role has no fit yet; the unmeasured classes to probe; the classes (`class_key`) a validation kernel
+    finds over the gate. A validation kernel of a class no fitting kernel is of tests the fit where it carries over
+    (its nearest calibrated kernel's schedule): until `PROBES` of them pass in a round none misses, more of the classes
+    lowering reaches inside the region and none calibrated take one validation kernel each, in a fixed random order.
+    A kernel the listing reader cannot count (a call or a branch on data in run) is no evidence either way, and a class
+    of none but such kernels is probed no more."""
     fit = _stalled([r for r in records if r['use'] != 'validate'])
     proxy = KernelProxy.calibrate(fit, {plan.variant.variant_id: plan.region}, 0, dict.fromkeys(SETUPS, 0.0))
     sample: Dict[Tuple[str, int], set] = defaultdict(set)
+    probe: Dict[Tuple[str, int], set] = {}
     missed = set()
     for (group, length), picked in plan.picked.items():
+        taken = {d['name'] for ds in picked.values() for d in ds}
         counted, uncounted = defaultdict(int), defaultdict(int)
         for r in records:
-            if r['group'] == group and r['design'] in {d['name'] for ds in picked.values() for d in ds}:
+            if r['group'] == group and r['design'] in taken:
                 where = _where(proxy, r)
                 if where is not None:
                     (counted if r['static'] is not None else uncounted)[where] += 1
+        carried = Counter()  # validation kernels of unmeasured classes, by whether they miss the gate
         for design in picked['validate']:
             for kernel in design['kernels']:
                 record = next((r for r in records if r['key'] == kernel['key']), None)
@@ -542,18 +569,34 @@ def _gate(records: List[Dict], plan: 'Plan', gate: float):
                 if held is None:
                     sample[group, length].add(where)
                     continue
-                if abs(held / record['static'] - 1) > gate:
+                key = _model_key(record['variant'], record['role'], group)
+                over = abs(held / record['static'] - 1) > gate
+                if where[1] not in proxy.models[key]['classes']:
+                    carried[over] += 1
+                if over:
                     sample[group, length].add(where)
-                    missed.add(class_key(_model_key(record['variant'], record['role'], group), where[1]))
-        for design in plan.surveyed.get((group, length), []):  # classes lowering reaches that none calibrated
+                    missed.add(class_key(key, where[1]))
+        unprobed = set()
+        for design in plan.surveyed.get((group, length), []):
+            if design['name'] in taken or design['name'] in plan.failed or not _inside(design, plan.region):
+                continue
             for kernel in design['kernels']:
                 where = _where(proxy, {**kernel, 'group': group})
                 model = proxy.models.get(_model_key(kernel['variant'], kernel['role'], group))
                 if where is None or where[1] in model['classes']:
                     continue
-                if counted[where] or uncounted[where] < 2:  # else no kernel of it compiled so far reads as a count
-                    sample[group, length].add(where)
-    return {key: wanted for key, wanted in sample.items() if wanted}, missed, proxy
+                if not counted[where] and uncounted[where] < 2:  # two compiled, neither read as a count: no more
+                    unprobed.add(where)
+        wanted = PROBES if carried[True] else PROBES - carried[False]
+        order = sorted(unprobed, key=lambda w: hashlib.sha256(json.dumps([group, length, *w]).encode()).digest())
+        if wanted > 0 and order:
+            probe[group, length] = set(order[:wanted])
+    return {key: wanted for key, wanted in sample.items() if wanted}, probe, missed, proxy
+
+
+def _inside(design: Mapping, region: Mapping[str, int]) -> bool:
+    """Whether a design's features are all at least the region's least."""
+    return all(design['features'][n] >= least for n, least in region.items())
 
 
 def _stalled(records: List[Dict]) -> List[Dict]:

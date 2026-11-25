@@ -159,12 +159,60 @@ def test_a_variant_stopped_mid_calibration_keeps_its_last_rounds_fit(tmp_path, m
         return next(builds)
 
     monkeypatch.setattr(calibrate, '_build', build)
-    monkeypatch.setattr(calibrate, '_gate', lambda *_: ({(group, 1): {None}}, {'missed'}, SimpleNamespace(models={})))
+    monkeypatch.setattr(
+        calibrate, '_gate', lambda *_: ({(group, 1): {None}}, {}, {'missed'}, SimpleNamespace(models={}))
+    )
     evidence = calibrate.Evidence(tmp_path / 'evidence.json')
     with pytest.raises(StopIteration):
         calibrate._calibrate_variant(plan, evidence, 1, 0.1, 6, CHECKED, tmp_path)
     fit = json.loads((tmp_path / 'dense.b.r.v1.json').read_text())
     assert fit == {'region': {}, 'records': [], 'excluded': ['missed']}
+
+
+def test_a_run_fits_on_every_design_an_earlier_run_measured(tmp_path):
+    """Compiled before, a legal design inside the region joins the fit at no build; one the evidence lacks or refused,
+    one outside the region and one picked already (held out) do not."""
+    from aie4ml.cost import calibrate
+
+    space = dataclasses.replace(
+        DESCRIPTORS['dense'].space,
+        choices={
+            'act_bits': (8,),
+            'weight_bits': (8,),
+            'out_bits': (8,),
+            'bias': (True,),
+            'relu': (True,),
+            'pool': (0,),
+        },
+        shape={'rows': (4,), 'k': (48, 96, 192), 'n': (16, 32, 64)},
+        lengths=(1,),
+    )
+    variant = next(v for v in get_op_impl_registry().candidates('dense') if v.variant_id == 'dense.b.r.v1')
+    plan = Plan(space, variant, 'xcvc1902-vsva2197-2mp-e-s', 'C', {'tile_inner_lhs': 96}, tmp_path, jobs=1)
+    plan.survey({})
+    (group,) = plan.choices
+    plan.extend(group, 1, fit=0, validate=1, least=False)
+    (held,) = plan.picked[group, 1]['validate']
+    evidence = calibrate.Evidence(tmp_path / 'evidence.json')
+
+    def measure(design, refused=False):
+        for kernel in design['kernels']:
+            fingerprints = calibrate.source_fingerprints(kernel['kernel'], kernel['template'])
+            source, fingerprint = next(iter(fingerprints.items()))
+            compiled = {'source': source, 'fingerprint': fingerprint, 'plan': None, 'static': 3, 'wrapper': 0}
+            refusal = {**calibrate._REFUSED, 'refusal': 'failed', 'fingerprints': fingerprints}
+            evidence.kernels[kernel['key']] = refusal if refused else {**compiled, 'cycles': None}
+
+    legal = sorted(plan.surveyed[group, 1], key=lambda d: d['name'])
+    inside = [d for d in legal if d['features']['tile_inner_lhs'] >= 96 and d is not held]
+    outside = [d for d in legal if d['features']['tile_inner_lhs'] < 96]
+    assert len(inside) > 2 and outside
+    adopted, refused = inside[:2]  # the rest unmeasured
+    for design in (held, adopted, *outside):
+        measure(design)
+    measure(refused, refused=True)
+    plan.adopt(evidence)
+    assert [d['name'] for d in plan.picked[group, 1]['fit']] == [adopted['name']]
 
 
 def _rebuilt(job, out):
@@ -245,12 +293,55 @@ def test_the_gate_samples_the_loop_classes_a_fit_misses_and_ignores_kernels_it_c
         variant=SimpleNamespace(variant_id='dense.b.r.v1'),
         region={},
         surveyed={},
+        failed=set(),
         picked={(GROUP, 1): designs('d', exact, uncounted), (GROUP, 3): designs('e', off)},
     )
-    sample, missed, proxy = calibrate._gate(fit + [exact, off, uncounted], plan, 0.1)
+    sample, _, missed, proxy = calibrate._gate(fit + [exact, off, uncounted], plan, 0.1)
     loop = loop_class(off['trips'], proxy.models[f'dense.b.r.v1 single {GROUP}']['thresholds'])
     assert sample == {(GROUP, 3): {('single', loop)}}
     assert missed == {f'dense.b.r.v1 single {GROUP} {loop}'}
+
+
+@pytest.mark.parametrize(
+    'misses, probed',
+    [((False, True), 2), ((False,), 1), ((False, False), 0)],
+    ids=['a-miss-draws-afresh', 'one-short', 'all-passed'],
+)
+def test_the_gate_probes_unmeasured_classes_until_a_rounds_probes_all_pass(monkeypatch, misses, probed):
+    """Validation kernels of classes no fitting kernel is of test the fit where it carries over: one of them missing
+    draws `PROBES` more unmeasured classes, fewer than `PROBES` passing draw the rest; only classes a design can still
+    take inside the region, none with a validation kernel already, and a class it misses is sampled."""
+    from types import SimpleNamespace
+
+    from aie4ml.cost import calibrate
+    from cost.test_proxy import GROUP, MODEL, _record
+
+    monkeypatch.setattr(calibrate, 'PROBES', 2)
+    proxy = SimpleNamespace(models={MODEL: {'classes': {'[1, 1, 4]': 0}, 'thresholds': [99, 99, 99]}})
+    monkeypatch.setattr(calibrate.KernelProxy, 'calibrate', lambda *_: proxy)
+    monkeypatch.setattr(calibrate, 'static', lambda _, r: r['static'] * (1.5 if r['miss'] else 1.0))
+
+    def design(name, J, Kt=4):
+        return {'name': name, 'features': {'Kt': Kt}, 'kernels': [{**_record(1, J, Kt, design=name), 'key': name}]}
+
+    held = [design(f'v{J}', J) for J in range(2, 2 + len(misses))]
+    records = [{**d['kernels'][0], 'use': 'validate', 'miss': miss} for d, miss in zip(held, misses)]
+    plan = SimpleNamespace(
+        variant=SimpleNamespace(variant_id='dense.b.r.v1'),
+        region={'Kt': 4},
+        failed={'failed'},
+        picked={(GROUP, 1): {'fit': [], 'least': [], 'validate': held}},
+        surveyed={
+            (GROUP, 1): held
+            + [design(f's{J}', J) for J in (5, 6, 7)]
+            + [design('measured', 1), design('outside', 8, Kt=2), design('failed', 9)]
+        },
+    )
+    sample, probe, missed, _ = calibrate._gate(records, plan, 0.1)
+    unprobed = {('single', f'[1, {J}, 4]') for J in (5, 6, 7)}
+    assert len(probe.get((GROUP, 1), set())) == probed and probe.get((GROUP, 1), set()) <= unprobed
+    assert missed == ({f'{MODEL} [1, 3, 4]'} if True in misses else set())
+    assert sample == ({(GROUP, 1): {('single', '[1, 3, 4]')}} if True in misses else {})
 
 
 def test_a_survey_keeps_its_variants_kernels_not_those_feeding_it(tmp_path):

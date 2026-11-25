@@ -120,11 +120,14 @@ def test_a_body_unrolled_over_two_extents_grows_with_their_product():
         assert proxy.cost(_spec(Z, J, Kt), 'single').cycles == pytest.approx((10 + Z * (5 + 2 * J * Kt)) * 1.1)
 
 
-def test_the_cascade_words_a_chain_kernel_moves_are_learned_from_its_compiled_kernels():
+def test_a_chain_kernels_cascade_words_and_access_pattern_are_learned_from_its_compiled_kernels():
+    """A first kernel writes 8 words a column after its 22 cycles of row and column setup, and ends on a column's k
+    steps: its words and the cycles after its last write follow its trips, past those calibrated too."""
     proxy = _proxy(_calibration(roles=('single', 'first')))
-    cost = proxy.cost(_spec(2, 5, 9), 'first')
-    assert proxy.blocks == {'dense.b.r.v1': 8} and cost.cascade == (10, 8)
-    assert cost.cycles == pytest.approx(_cycles(2, 5, 9, 'first') * 1.1)
+    for Z, J, Kt in ((2, 5, 9), (2, 9, 20)):
+        cost = proxy.cost(_spec(Z, J, Kt), 'first')
+        assert cost.cascade == (8 * Z * J, 22.0, 0, 3.0 * Kt)
+        assert cost.cycles == pytest.approx(_cycles(Z, J, Kt, 'first') * 1.1)
 
 
 def test_the_proxy_refuses_what_it_was_not_calibrated_for():
@@ -229,11 +232,13 @@ def test_a_kernel_costs_the_same_in_any_chain_and_calibration_fails_if_it_did_no
         _proxy([*records, {**again, 'plan': wrong}])
 
 
-def test_a_middle_kernel_reads_each_block_before_its_work_and_writes_it_after():
-    events = cascade_timeline(100.0, blocks=2, words=2, reads=True, writes=True)
-    assert [kind for _, kind in events] == ['read', 'read', 'write', 'write'] * 2 + ['end']
+def test_a_middle_kernel_reads_ahead_then_passes_each_word_on_as_it_reads_another():
+    events = cascade_timeline(100.0, words=4, lead=10.0, ahead=2, tail=6.0, reads=True, writes=True)
+    assert [kind for _, kind in events] == ['read'] * 3 + ['write', 'read'] + ['write'] * 3 + ['end']
     assert sum(active for active, _ in events) == 100.0
-    assert events[0][0] == 1.0 and events[2][0] == (100 - 8) / 2 + 1
+    assert events[0] == (11.0, 'read') and events[-1] == (6.0, 'end')
+    short = cascade_timeline(10.0, words=4, lead=8.0, ahead=0, tail=8.0, reads=False, writes=True)
+    assert sum(active for active, _ in short) == 10.0 and short[0] == (4.0, 'write')
 
 
 def test_a_kernel_is_refused_once_what_its_group_was_compiled_from_changes(monkeypatch):

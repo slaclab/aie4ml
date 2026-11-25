@@ -22,8 +22,10 @@ over products of up to three trips where that misses them by less (`_direct`). A
 wrapper's bundles with run's (`listing.loop_plan`) and adds no wrapper cycles apart.
 
 A kernel's cost reads only its own features, trips and role; its chains' length and number are the graph's. For
-chains, `cascade_timeline` spreads the cycles over blocks of partial results, words read before each block and written
-after. The artifact also holds the target's fitted cascade link latency and handoff setups (aie4ml.cost.design).
+chains, `cascade_timeline` lays its cycles around its cascade accesses as its schedule places them: the cycles before
+its first access and after its last, and the words a middle kernel reads before writing its first -- positions of the
+template too, else its schedule's kernels' median (`_access`). The artifact also holds the target's fitted cascade
+link latency and handoff setups (aie4ml.cost.design).
 """
 
 from __future__ import annotations
@@ -53,14 +55,14 @@ DIRECT_MISS = 0.05  # a template's largest miss of its own kernels' issue cycles
 
 @dataclass(frozen=True)
 class KernelCost:
-    """Cycles per call (own stalls included, wrapper apart) with their empirical range and, in a chain, (blocks,
-    words per block); all None, with the `refusal`, when there is no estimate."""
+    """Cycles per call (own stalls included, wrapper apart) with their empirical range and, in a chain, its cascade
+    words and access pattern (`cascade_timeline`); all None, with the `refusal`, when there is no estimate."""
 
     cycles: Optional[float]
     low: Optional[float]
     high: Optional[float]
     wrapper: Optional[int]
-    cascade: Optional[Tuple[int, int]]
+    cascade: Optional[Tuple[int, float, int, float]]  # words, lead, ahead, tail
     refusal: Optional[str] = None
 
 
@@ -71,7 +73,6 @@ class KernelProxy:
     compiler: str  # the AIE compiler release the calibration kernels were compiled with
     params: Dict[str, List[str]]  # variant id -> every kernel parameter its code groups were calibrated by
     regions: Dict[str, Dict[str, int]]  # variant id -> the least value of each feature it was calibrated from
-    blocks: Dict[str, int]  # variant id -> cascade words of one block of partial results
     stalls: Dict[str, List[float]]  # 'variant group' -> lowest, median and highest stall share simulated
     # 'variant role group' -> what its kernels were compiled from (`_compiled`), its loops' thresholds, each loop
     # class's schedule, the calibrated trips and their schedules, the schedules (`_fit`), the fallback fit and the
@@ -114,7 +115,7 @@ class KernelProxy:
         cascade = None
         if role != 'single':
             words = round(float(np.dot(model['words'], _terms(features))))
-            cascade = (words // self.blocks[variant], self.blocks[variant])
+            cascade = (words, *_shape(schedule, trips, words))
         return KernelCost(
             issue * (1 + stall),
             issue * (1 + low) * (1 + least),
@@ -153,9 +154,6 @@ class KernelProxy:
         for r in records:
             if r['cycles'] is not None and r['role'] == 'single':
                 stalls[_group(r['variant'], r['group'])].append(r['cycles'] / r['static'] - 1)
-        blocks = {
-            variant: math.gcd(*[n for (v, _, _), n in words.items() if v == variant and n]) or 1 for variant in params
-        }
         regions = {variant: dict(regions[variant]) for variant in params}
         inside = [
             {**r, 'words': words[(r['variant'], r['role'], r['coordinate'])]}
@@ -198,7 +196,6 @@ class KernelProxy:
             compiler,
             params,
             regions,
-            blocks,
             stalls,
             models,
             residuals,
@@ -256,21 +253,28 @@ def _compiled(members: Sequence[Mapping]) -> Dict:
     return {'source': source, 'fingerprint': fingerprint}
 
 
-def cascade_timeline(cycles: float, blocks: int, words: int, reads: bool, writes: bool) -> Timeline:
-    """One call of a kernel of a cascade chain whose `cycles` go to `blocks` equal blocks of work: a reader takes
-    each block's `words` before the block's work, a writer hands them on after it, each word taking a cycle."""
-    work = (cycles - blocks * words * (reads + writes)) / blocks
+def cascade_timeline(
+    cycles: float, words: int, lead: float, ahead: int, tail: float, reads: bool, writes: bool
+) -> Timeline:
+    """One call of a kernel of a cascade chain: `lead` cycles before its first cascade access and `tail` after its
+    last, an access a cycle and the rest evenly between; a middle kernel reads `ahead` words before writing the first,
+    then writes each in the bundle reading the one `ahead` on. Lead and tail shrink alike to fit a shorter call."""
+    if reads and writes:
+        slots = [('read',)] * ahead + [('read', 'write')] * (words - ahead) + [('write',)] * ahead
+    else:
+        slots = [('read',) if reads else ('write',)] * words
+    if not slots:
+        return [(cycles, 'end')]
+    spare = max(cycles - len(slots), 0.0)
+    if lead + tail > spare:
+        lead, tail = lead * spare / (lead + tail), tail * spare / (lead + tail)
+    gap = (spare - lead - tail) / max(1, len(slots) - 1)
     events: Timeline = []
-    before = 0.0
-    for _ in range(blocks):
-        if reads:
-            events += [(before + 1 if i == 0 else 1.0, 'read') for i in range(words)]
-            before = 0.0
-        before += work
-        if writes:
-            events += [(before + 1 if i == 0 else 1.0, 'write') for i in range(words)]
-            before = 0.0
-    return events + [(before, 'end')]
+    before = lead
+    for slot in slots:
+        events += [(before + 1, slot[0]), *((0.0, kind) for kind in slot[1:])]
+        before = gap
+    return events + [(tail, 'end')]
 
 
 def loop_class(trips: Sequence[int], thresholds: Sequence[int]) -> str:
@@ -351,12 +355,14 @@ def _fit(records: Sequence[Mapping]) -> Dict[str, Dict]:
             if len(wrappers) != 1:
                 raise ValueError(f'{key} {name}: wrapper cycles vary within one schedule: {wrappers}.')
             skeleton, positions = _skeleton(by[name][0]['plan']), _template(by[name])
+            accesses = [_access(r) for r in by[name] if r['role'] != 'single']
             schedules.append(
                 {
                     'schedule': name,
                     'skeleton': skeleton,
                     'positions': positions,
                     'direct': _direct(by[name], skeleton, positions),
+                    'access': [float(v) for v in np.median(accesses, axis=0)] if accesses else None,
                     'wrapper': wrappers[0],
                     'kernels': len(by[name]),
                 }
@@ -408,6 +414,25 @@ def _skeleton(plan: Mapping) -> Dict:
     return {'hardware': plan['hardware'], 'loops': [_skeleton(i) for i in plan['items'] if isinstance(i, dict)]}
 
 
+def _access(record: Mapping) -> List[int]:
+    """A chain kernel's cascade access pattern: cycles before its first access, words it reads before writing its
+    first (a middle kernel's), cycles after its last access."""
+    line = timeline(LoopPlan(Loop.from_record(record['plan']), conditional=False), 0.0)
+    kinds = [kind for _, kind in line]
+    ahead = kinds.index('write') if kinds[0] == 'read' and 'write' in kinds else 0
+    return [int(line[0][0]) - 1, ahead, int(line[-1][0])]
+
+
+def _shape(schedule: Mapping, trips: Sequence[int], words: int) -> Tuple[float, int, float]:
+    """A chain kernel's access pattern (`_access`) at its trips: its schedule template's last positions, else the
+    median of its schedule's kernels."""
+    if schedule['positions'] is None:
+        lead, ahead, tail = schedule['access']
+    else:
+        lead, ahead, tail = np.asarray(schedule['positions'])[-3:] @ np.asarray(_basis(trips))
+    return max(float(lead), 0.0), min(max(round(float(ahead)), 0), words), max(float(tail), 0.0)
+
+
 def _templated(skeleton: Mapping, positions: Sequence[Sequence[float]], trips: Sequence[int]) -> int:
     """The issue cycles a schedule's template (`_template`) gives a kernel of its trips."""
     values = np.rint(np.asarray(positions) @ np.asarray(_basis(trips))).astype(int)
@@ -434,7 +459,7 @@ def _template(members: Sequence[Mapping]) -> Optional[List[List[float]]]:
     if len(members) < MIN_KERNELS:
         return None
     a = np.array([_basis(r['trips']) for r in members])
-    y = np.array([_positions(r['plan']) for r in members], float)
+    y = np.array([_positions(r['plan']) + (_access(r) if r['role'] != 'single' else []) for r in members], float)
     width, affine = a.shape[1], 1 + 2 * len(members[0]['trips'])
     candidates = [()] + [c for k in (1, 2) for c in itertools.combinations(range(1, affine), k)]
     terms = range(1, width)

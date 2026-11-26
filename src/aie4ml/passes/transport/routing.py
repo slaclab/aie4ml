@@ -13,11 +13,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 
+from ...ir.plan import PLIO, PORT, SHARED_MEMORY
 from ...op_impls.common_types import PORT_KIND_BUFFER
 from ...utils import sanitize_identifier
 from ..cpsat import cp_model
-from ..shared_buffer import SHARED_MEMORY, pinned_locations, placed_locations
-from .materialize import PLIO, PORT
+from ..shared_buffer import pinned_locations, placed_locations
 
 MEMTILE_ROW, SHIM_ROW = -1, -2
 BELOW = None  # in the design search, a PLIO or a memory tile not placed yet: any within a column of the tile

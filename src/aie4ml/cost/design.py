@@ -11,15 +11,14 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from ..aie_types import width_for_format
+from ..ir.plan import DMA, PORT, SHARED_MEMORY, STREAM
 from ..op_impls.utils.precision import element_bytes
-from ..passes.shared_buffer import DMA, SHARED_MEMORY, STREAM
 from ..utils import sanitize_identifier
 from .chain import Cascade, Link, Timeline, interval
 
 STAGING = 'memtile:'  # a buffer staged in a memory tile, as `graph_edges` names it
 BUFFERS = 2  # the buffers ADF gives a kernel's buffer port: ping and pong
 PERIODS = 12  # inferences the interval averages, once filled: a whole number of any period of 1-4, 6 or 12
-_PORT = re.compile(r'^(?P<graph>\w+)\.(?P<group>\w+)\[(?P<port>\d+)\]$')
 _KERNEL = re.compile(r'^(kk\[\d+\])\.')
 
 
@@ -80,7 +79,7 @@ def graph_edges(execution, physical) -> List[Edge]:
 
     def port(endpoint: str, direction: str):
         """The kernels behind a kernel graph's port, and the bytes of its buffer; None at the boundary."""
-        match = _PORT.match(endpoint)
+        match = PORT.match(endpoint)
         if match is None or match['graph'] not in graphs:
             return None
         inst = graphs[match['graph']]

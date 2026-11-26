@@ -124,9 +124,7 @@ class KernelSpecialization:
 
 
 def kernel_specialization(inst) -> KernelSpecialization:
-    from ..writer import TEMPLATE_ROOT
-
-    header = next((TEMPLATE_ROOT / 'nnet_utils').rglob(inst.variant.graph_header), None)
+    header = next((_TEMPLATES / 'nnet_utils').rglob(inst.variant.graph_header), None)
     if header is None:
         raise ValueError(f'{inst.name}: no kernel sources hold its graph header {inst.variant.graph_header!r}.')
     return KernelSpecialization(

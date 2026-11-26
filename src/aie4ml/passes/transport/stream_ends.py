@@ -18,9 +18,9 @@ from typing import Dict, Tuple
 
 from ...errors import ConfigRefused
 from ...ir import get_backend_context
+from ...ir.plan import PLIO
 from ..base import AIEPass
 from ..cpsat import cp_model
-from .materialize import PLIO
 from .routing import MEMTILE_ROW, SHIM_ROW, Unplaced, _candidates, ordered, plan_streams
 
 Tile = Tuple[int, int]

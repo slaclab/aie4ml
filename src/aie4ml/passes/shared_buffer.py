@@ -29,16 +29,6 @@ from ..op_impls.common_types import PORT_KIND_BUFFER
 
 Tile = Tuple[int, int]
 
-SHARED_MEMORY = 'shared_memory'
-"""A direct buffer edge realised as one buffer both kernels reach: both ports are pinned to one memory."""
-
-DMA = 'dma'
-"""A direct buffer edge not proven one buffer: its ports are pinned to different memories, which a DMA copy
-joins, or other readers (fanout, multicast, a view) leave the compiler free to copy it."""
-
-STREAM = 'stream'
-"""A direct stream edge: the kernels exchange data on core streams, with no buffer to share or copy."""
-
 
 def port_problem(inst, group: str, port: int, direction: str) -> Optional[str]:
     for binding in getattr(inst.ports, direction).values():

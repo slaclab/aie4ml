@@ -14,13 +14,13 @@ from itertools import zip_longest
 
 from ..errors import ConfigRefused
 from ..ir import get_backend_context
+from ..ir.plan import DMA, PORT, SHARED_MEMORY
 from ..op_impls.base import KERNEL_BANKS
 from ..op_impls.common_types import PORT_KIND_BUFFER
 from ..utils import sanitize_identifier
 from .base import AIEPass
-from .shared_buffer import DMA, SHARED_MEMORY, hand_over_problem, placed_buffers, placed_locations, reached
+from .shared_buffer import hand_over_problem, placed_buffers, placed_locations, reached
 from .transport.dma_resources import KERNEL_BUFFERS, memtile_port_bds, pool_use, tile_port_bds
-from .transport.materialize import PORT
 from .transport.model import TransportUnit
 from .transport.routing import plan_streams, route_overflow
 

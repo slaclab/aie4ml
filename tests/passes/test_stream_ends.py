@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
+
 import numpy as np
 import pytest
 from aie4ml.errors import ConfigRefused
@@ -14,25 +18,29 @@ from helpers import TensorProto, dq, helper, lower, make_model, numpy_helper, pa
 AIE_MLV2_PART = 'xc2ve3858-ssva2112-2MP-e-S'
 
 
-def _fanned_out(rows=64, features=48, out=64):
-    """x -> d1 -> d2: d1 in two row bands, d2 in four row bands of three K slices; each band of d1 goes to 6 tiles."""
+def _fanned_out(rows=64, features=48, out=64, branch=False):
+    """x -> d1 -> d2: d1 in two row bands, d2 in four row bands of three K slices; each band of d1 goes to 6 tiles.
+    With `branch`, d3 reads h too."""
     rng = np.random.default_rng(3)
+    readers = {'d2': ('w2', 'y'), **({'d3': ('w3', 'z')} if branch else {})}
     nodes: list = []
-    for name in ('x', 'w1', 'w2'):
+    for name in ('x', 'w1', *(w for w, _ in readers.values())):
         dq(nodes, f'{name}_i8', name, name)
     nodes.append(helper.make_node('MatMul', ['x', 'w1'], ['h_raw'], name='d1'))
     qdq(nodes, 'h_raw', 'h', 'h')
-    nodes.append(helper.make_node('MatMul', ['h', 'w2'], ['y_raw'], name='d2'))
-    qdq(nodes, 'y_raw', 'y', 'y')
+    for name, (weights, result) in readers.items():
+        nodes.append(helper.make_node('MatMul', ['h', weights], [f'{result}_raw'], name=name))
+        qdq(nodes, f'{result}_raw', result, result)
+    weights = {'w1_i8': rng.integers(-4, 4, size=(features, features), dtype=np.int8)}
+    weights |= {f'{w}_i8': rng.integers(-4, 4, size=(features, out), dtype=np.int8) for w, _ in readers.values()}
     return make_model(
         'fanned_out',
         nodes=nodes,
         inputs=[('x_i8', TensorProto.INT8, [rows, features])],
-        outputs=[('y', TensorProto.FLOAT, [rows, out])],
+        outputs=[(result, TensorProto.FLOAT, [rows, out]) for _, result in readers.values()],
         initializers=[
-            *(p for name in ('x', 'w1', 'w2', 'h', 'y') for p in qparams(name)),
-            numpy_helper.from_array(rng.integers(-4, 4, size=(features, features), dtype=np.int8), 'w1_i8'),
-            numpy_helper.from_array(rng.integers(-4, 4, size=(features, out), dtype=np.int8), 'w2_i8'),
+            *(p for name in ('x', 'w1', 'h', *(n for pair in readers.values() for n in pair)) for p in qparams(name)),
+            *(numpy_helper.from_array(array, name) for name, array in weights.items()),
         ],
     )
 
@@ -108,3 +116,30 @@ def test_no_route_runs_along_the_memory_tiles_row():
     for route in routes:
         assert all(row != -1 or side in ('North', 'South') for _, row, side in route)
     assert {row for route in routes for _, row, side in route if side in ('East', 'West')} == {-2, 2}
+
+
+def test_placement_is_the_same_whatever_the_hash_seed(tmp_path):
+    """h leaves d1 to d2's memory-tile buffers and to d3's: a stream's targets mix placed tiles with ends placement
+    chooses, which a set orders by Python's per-process string hash. The same model must place the same way."""
+    script = (
+        'import importlib.util, json, sys\n'
+        f'sys.path[:0] = {sys.path!r}\n'
+        f'spec = importlib.util.spec_from_file_location("streams", {__file__!r})\n'
+        'tests = importlib.util.module_from_spec(spec); spec.loader.exec_module(tests)\n'
+        'directives = {**tests.DIRECTIVES, "d3": tests.parallelism(1, contract="outer")}\n'
+        'ctx = tests.lower(tests._fanned_out(branch=True), __import__("pathlib").Path(sys.argv[1]), directives,\n'
+        '                  part=tests.AIE_MLV2_PART)\n'
+        'plan = ctx.ir.physical.plan\n'
+        'print(json.dumps([[b["name"], b["place"]] for b in plan["buffers"]] + [plan["plio_columns"]]))\n'
+    )
+    placed = [
+        subprocess.run(
+            [sys.executable, '-c', script, str(tmp_path / seed)],
+            env={**os.environ, 'PYTHONHASHSEED': seed},
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.splitlines()[-1]
+        for seed in ('1', '3')
+    ]
+    assert placed[0] == placed[1]

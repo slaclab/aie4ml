@@ -109,9 +109,15 @@ def routed(
     the route whose fullest link stays emptiest (`_route`)."""
     demand: Dict[Link, frozenset] = {}
     for stream, (source, targets) in streams.items():
-        for target in sorted(targets, key=str):
+        for target in ordered(targets):
             _route(demand, stream, source, target, ports, columns)
     return demand
+
+
+def ordered(targets) -> list:
+    """A stream's targets in one order every run: a set of tiles and unplaced ends iterates by string hashes, which
+    differ between processes, and the order the solvers meet them decides which of equal routes or placements wins."""
+    return sorted(targets, key=str)
 
 
 def route_overflow(
@@ -141,7 +147,7 @@ def _fits(streams, ports, columns: Optional[int]) -> bool:
     used: Dict[Tuple[object, Link], cp_model.IntVar] = {}  # (stream, link): the stream crosses the link
     load: Dict[Link, list] = {}
     for stream, (source, targets) in streams.items():
-        for target in targets:
+        for target in ordered(targets):
             picks = []
             for candidate in _candidates(source, target, columns):
                 pick = model.NewBoolVar('')

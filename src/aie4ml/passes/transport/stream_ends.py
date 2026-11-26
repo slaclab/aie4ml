@@ -21,7 +21,7 @@ from ...ir import get_backend_context
 from ..base import AIEPass
 from ..cpsat import cp_model
 from .materialize import PLIO
-from .routing import MEMTILE_ROW, SHIM_ROW, Unplaced, _candidates, plan_streams
+from .routing import MEMTILE_ROW, SHIM_ROW, Unplaced, _candidates, ordered, plan_streams
 
 Tile = Tuple[int, int]
 # A solve keeps the best placement found in this deterministic time; its one worker decides alike every run.
@@ -152,7 +152,7 @@ def _placement(ctx, buffers) -> Dict[str, Tile]:
         model.Add(sum(picks) == chosen)
 
     for stream, (source, targets) in streams.items():
-        for target in targets:
+        for target in ordered(targets):
             if all(isinstance(end, Unplaced) and not PLIO.match(end.end) for end in (source, target)):
                 raise RuntimeError(f'{stream}: a stream from one memory-tile buffer to another.')
             for source_tile, source_at in options(source).items():

@@ -5,15 +5,16 @@
 
 Run where Vitis is installed. Per variant it lowers every discrete choice of its op type's calibration space
 (aie4ml.cost.variants) at every shape point and chain length, finding the code groups they reach; per group and chain
-length it samples points far apart among those lowering accepts, inside the region, holding some out, and fits too on
-those an earlier run measured; compiles each kernel once while what it is compiled from stands (the evidence cache: its
-source, headers, options and parameter template; `Evidence.measured`), several designs to a compile; simulates a few for
-stalls, once while their kernels compile to the same schedule (`Evidence.add`); adds points where a loop class has no
-fit or its held-out kernels miss the `--gate`, and holds out kernels of classes no point is of until the fit carries to
-them. Before any long build it checks the installed compiler's listings against the simulator. After the Dense variant
-it fits the target's boundary, cascade link and handoff setups through `estimate` on simulated single kernels, chains
-and the transport benchmarks (aie4ml.cost.transport); after every variant it writes the generation's artifact into the
-package (`ARTIFACTS`), so a run stopped early keeps the variants it finished.
+length it samples points far apart among those lowering accepts, inside the region, holding some out, and takes too
+those an earlier run measured, held out as it held them; compiles each kernel once while what it is compiled from stands
+(the evidence cache: its source, headers, options and parameter template; `Evidence.measured`), several designs to a
+compile; simulates a few for stalls, once while their kernels compile to the same schedule (`Evidence.add`); adds points
+where a loop class has no fit or its held-out kernels miss the `--gate`, and holds out kernels of classes no point is of
+until the fit carries to them. Before any long build it checks the installed compiler's listings against the
+simulator. After `transport.VEHICLE` it fits the target's boundary, cascade link and handoff setups through `estimate`
+on simulated single kernels, chains and the transport benchmarks (aie4ml.cost.transport); a run without it takes an
+earlier one's. After every variant it writes the generation's artifact into the package (`ARTIFACTS`), so a run stopped
+early keeps the variants it finished.
 """
 
 from __future__ import annotations

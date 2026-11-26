@@ -25,8 +25,17 @@ most 5% higher where its interval is at least 5% lower and saves at least twice 
 `'throughput'`, the two swapped), the one saving most for what it spends. It weighs the designs it placed already and
 builds more only within `SearchBuilds`. The lowering prints the trade it made; `Tradeoff: False` keeps the fastest.
 
-All rank designs by a rough, relative estimate of cycles, not a timing model: each kernel's multiply-accumulates or loads,
-plus each hand-over's bytes (none where two kernels share a buffer, twice through a memory tile).
+All rank designs by their estimated cycles. AIE-MLv2 ships a cost model calibrated against the AIE compiler and
+simulator (`aie4ml-calibrate`): each kernel's cycles from its compiled loops, a chain's from its cascade accesses, each
+hand-over's from its bytes and the setups fitted on that generation, composed over the placed design inference by
+inference. A kernel it does not cover (another generation, a variant not calibrated, a shape outside the fit, a kernel
+source changed since) takes the analytic estimate, its multiply-accumulates or loads, which only ranks: the lowering
+names those layers, and `aie_pipeline.json` (`timing.analytic`) says why.
+
+`aie4ml-calibrate --target <part or platform> --variant <ids>` fits a generation's cost model where Vitis is installed:
+it compiles and simulates kernels of each variant, resuming from what its work directory measured before, and writes
+the artifact into the package (`aie4ml/cost/artifacts`). A cost model holds for the AIE compiler it was calibrated
+with; another warns at lowering.
 
 Placement keeps a hand-over in one shared buffer where the consumer's core reaches the producer's memory (west, north
 or south; east on AIE odd rows), and decides which hand-overs to share: it solves the whole placement at once

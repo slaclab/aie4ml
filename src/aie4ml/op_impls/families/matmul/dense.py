@@ -234,9 +234,9 @@ class _DenseVariantBase(_MatmulFamilyVariantBase):
 
     def _quantize_weight_bias(self, inst: ExecutionInstance):
         """Quantize the weight matrix and bias vector; shared by every dense contract."""
-        input_tensor = inst.node.inputs[0]
-        weight_tensor = inst.node.inputs[1]
-        bias_tensor = inst.node.inputs[2] if len(inst.node.inputs) > 2 else None
+        node = inst.node
+        input_tensor, weight_tensor = input_tensor_for_role(node, 'lhs'), input_tensor_for_role(node, 'rhs')
+        bias_tensor = input_tensor_for_role(node, 'bias') if has_input_role(node, 'bias') else None
 
         wi = weight_tensor.precision
         if isinstance(wi, FloatIntent):

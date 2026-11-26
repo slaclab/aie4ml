@@ -105,6 +105,8 @@ def test_the_search_keeps_the_fused_sums_where_they_save_their_tiles(tmp_path, g
     if generation != 'aie1':
         variants = [ctx.ir.execution.get(name).variant.variant_id for name in ('fc2_aie', 'fc3_aie')]
         assert variants == ['dense.b.r.residual.v1', 'dense.b.r.row.residual.v1']
+    # fc2 and fc3 have no bias: the residual fused after their weights is no bias either
+    assert all(ctx.ir.execution.get(name).artifacts['packed_bias'] is None for name in ('fc2_aie', 'fc3_aie'))
 
 
 def test_rows_read_beyond_the_sum_keep_it_an_add(tmp_path):

@@ -143,10 +143,11 @@ def aligned_sum_shifts(
 ) -> Tuple[int, int, int]:
     """The shifts of an exact sum of two fixed-point terms of `width` bits and fraction bits `fracs[:2]`, into an
     output of `fracs[2]`: the coarser term shifted onto the finer one's fixed point, where their sum is exact in
-    `accumulator_tag`, then shifted to the output's. Refused where the output is finer, or the alignment overflows."""
+    `accumulator_tag`, then shifted to the output's. Refused where the alignment overflows the accumulator a kernel
+    chose; an error where the output is finer than both terms, which no kernel's sum can be."""
     shifts = tuple(max(fracs[:2]) - frac for frac in fracs)
     if shifts[2] < 0:
-        raise ConfigRefused(f'{name}: output frac {fracs[2]} is finer than both terms {list(fracs[:2])}.')
+        raise ValueError(f'{name}: output frac {fracs[2]} is finer than both terms {list(fracs[:2])}.')
     if max(shifts[:2]) > int(accumulator_tag[3:]) - width - 1:
         raise ConfigRefused(f'{name}: aligning fixed points {list(fracs[:2])} overflows its {accumulator_tag}.')
     return shifts

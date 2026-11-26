@@ -36,11 +36,11 @@ DIRECTIVES = {'fc2': parallelism(1, cas_length=2, contract='inner'), 'fc3': para
 AIE1_DIRECTIVES = {name: parallelism(8, contract='outer') for name in ('fc1', 'fc2', 'fc3', 'fc4')}
 
 
-def _model(sum_read_elsewhere=False):
+def _model(sum_read_elsewhere=False, a_frac=4):
     rng = np.random.default_rng(11)
     nodes: list = []
     dq(nodes, 'x_q', 'x', 'x')
-    initializers = [*qparams('x', frac=5), *qparams('a', frac=4), *qparams('out', frac=4)]
+    initializers = [*qparams('x', frac=5), *qparams('a', frac=a_frac), *qparams('out', frac=4)]
     for block, (source, rows_frac, sum_name, rows_first) in enumerate((('x', 3, 'a', False), ('a', 2, 'out', True))):
         up, down = ('fc1', 'fc2') if block == 0 else ('fc4', 'fc3')
         for name in (up, down):
@@ -107,6 +107,13 @@ def test_the_search_keeps_the_fused_sums_where_they_save_their_tiles(tmp_path, g
         assert variants == ['dense.b.r.residual.v1', 'dense.b.r.row.residual.v1']
     # fc2 and fc3 have no bias: the residual fused after their weights is no bias either
     assert all(ctx.ir.execution.get(name).artifacts['packed_bias'] is None for name in ('fc2_aie', 'fc3_aie'))
+
+
+def test_a_sum_finer_than_both_its_terms_is_an_error_not_a_refusal(tmp_path):
+    """x (frac 5) + fc2's rows (frac 3) into a at frac 6: no kernel, fused or not, sums them exactly that fine, which
+    is the model's, so lowering says so rather than refusing every design."""
+    with pytest.raises(ValueError, match='finer than both terms'):
+        lower(_model(a_frac=6), tmp_path, DIRECTIVES, part=PARTS['aie-ml'])
 
 
 def test_rows_read_beyond_the_sum_keep_it_an_add(tmp_path):

@@ -81,6 +81,18 @@ def _broken_build(job, out):
     raise BuildFailed('Make target "compile" failed')
 
 
+def _compiled(evidence, design, refused=False):
+    """The design's kernels as a compile before gave them (`refused`: as Vitis refused them), from today's sources."""
+    from aie4ml.cost import calibrate
+
+    for kernel in design['kernels']:
+        fingerprints = calibrate.source_fingerprints(kernel['kernel'], kernel['template'])
+        source, fingerprint = next(iter(fingerprints.items()))
+        compiled = {'source': source, 'fingerprint': fingerprint, 'plan': None, 'static': 3, 'wrapper': 0}
+        refusal = {**calibrate._REFUSED, 'refusal': 'failed', 'fingerprints': fingerprints}
+        evidence.kernels[kernel['key']] = refusal if refused else {**compiled, 'cycles': None}
+
+
 def test_a_design_vitis_fails_to_build_is_refused_once_and_calibration_goes_on(tmp_path, monkeypatch):
     from aie4ml.cost import calibrate
 
@@ -110,6 +122,37 @@ def test_a_design_vitis_fails_to_build_is_refused_once_and_calibration_goes_on(t
     assert calibrate._build(plan, plan.designs(), calibrate.Evidence(evidence.path), 1, False, CHECKED) == failed
     plan.drop(failed)
     assert plan.designs() == []
+
+
+def test_a_design_failing_to_simulate_leaves_its_kernels_compiled_records(tmp_path, monkeypatch):
+    """Its kernels compiled before, a stall design whose build fails is dropped, but they keep their records: the
+    design failed, not they, and a later run may simulate them in another."""
+    from aie4ml.cost import calibrate
+
+    space = dataclasses.replace(
+        DESCRIPTORS['dense'].space,
+        choices={
+            'act_bits': (8,),
+            'weight_bits': (8,),
+            'out_bits': (8,),
+            'bias': (True,),
+            'relu': (True,),
+            'pool': (0,),
+        },
+        shape={'rows': (4,), 'k': (48,), 'n': (32,)},
+        lengths=(1,),
+    )
+    variant = next(v for v in get_op_impl_registry().candidates('dense') if v.variant_id == 'dense.b.r.v1')
+    plan = Plan(space, variant, 'xcvc1902-vsva2197-2mp-e-s', 'C', {}, tmp_path / 'designs', jobs=1)
+    plan.survey({})
+    (group,) = plan.choices
+    plan.extend(group, 1, fit=1, validate=0, least=False)
+    (design,) = plan.designs()
+    evidence = calibrate.Evidence(tmp_path / 'evidence.json')
+    _compiled(evidence, design)
+    monkeypatch.setattr(calibrate, '_measure', _broken_build)
+    assert calibrate._build(plan, [design], evidence, 1, True, CHECKED) == {design['name']}
+    assert all(evidence.measured(kernel)['static'] == 3 for kernel in design['kernels'])
 
 
 def test_only_a_simulated_designs_project_outlives_its_build(tmp_path, monkeypatch):
@@ -170,8 +213,8 @@ def test_a_variant_stopped_mid_calibration_keeps_its_last_rounds_fit(tmp_path, m
 
 
 def test_a_run_fits_on_every_design_an_earlier_run_measured(tmp_path):
-    """Compiled before, a legal design inside the region joins the fit at no build; one the evidence lacks or refused,
-    one outside the region and one picked already (held out) do not."""
+    """Compiled before, a legal design inside the region joins the fit at no build, but one the earlier run held out
+    is held out again; one the evidence lacks or refused, one outside the region and one picked already do not."""
     from aie4ml.cost import calibrate
 
     space = dataclasses.replace(
@@ -194,25 +237,17 @@ def test_a_run_fits_on_every_design_an_earlier_run_measured(tmp_path):
     plan.extend(group, 1, fit=0, validate=1, least=False)
     (held,) = plan.picked[group, 1]['validate']
     evidence = calibrate.Evidence(tmp_path / 'evidence.json')
-
-    def measure(design, refused=False):
-        for kernel in design['kernels']:
-            fingerprints = calibrate.source_fingerprints(kernel['kernel'], kernel['template'])
-            source, fingerprint = next(iter(fingerprints.items()))
-            compiled = {'source': source, 'fingerprint': fingerprint, 'plan': None, 'static': 3, 'wrapper': 0}
-            refusal = {**calibrate._REFUSED, 'refusal': 'failed', 'fingerprints': fingerprints}
-            evidence.kernels[kernel['key']] = refusal if refused else {**compiled, 'cycles': None}
-
     legal = sorted(plan.surveyed[group, 1], key=lambda d: d['name'])
     inside = [d for d in legal if d['features']['tile_inner_lhs'] >= 96 and d is not held]
     outside = [d for d in legal if d['features']['tile_inner_lhs'] < 96]
-    assert len(inside) > 2 and outside
-    adopted, refused = inside[:2]  # the rest unmeasured
-    for design in (held, adopted, *outside):
-        measure(design)
-    measure(refused, refused=True)
-    plan.adopt(evidence)
-    assert [d['name'] for d in plan.picked[group, 1]['fit']] == [adopted['name']]
+    assert len(inside) > 3 and outside
+    adopted, refused, earlier = inside[:3]  # the rest unmeasured
+    for design in (held, adopted, earlier, *outside):
+        _compiled(evidence, design)
+    _compiled(evidence, refused, refused=True)
+    plan.adopt(evidence, held_out={earlier['name']})
+    picked = {use: [d['name'] for d in designs] for use, designs in plan.picked[group, 1].items()}
+    assert picked['fit'] == [adopted['name']] and picked['validate'] == [held['name'], earlier['name']]
 
 
 def _rebuilt(job, out):
@@ -303,14 +338,15 @@ def test_the_gate_samples_the_loop_classes_a_fit_misses_and_ignores_kernels_it_c
 
 
 @pytest.mark.parametrize(
-    'misses, probed',
-    [((False, True), 2), ((False,), 1), ((False, False), 0)],
-    ids=['a-miss-draws-afresh', 'one-short', 'all-passed'],
+    'misses, fixable, probed',
+    [((False, True), True, 2), ((False, True), False, 1), ((False,), True, 1), ((False, False), True, 0)],
+    ids=['a-miss-draws-afresh', 'a-miss-none-can-measure-draws-none', 'one-short', 'all-passed'],
 )
-def test_the_gate_probes_unmeasured_classes_until_a_rounds_probes_all_pass(monkeypatch, misses, probed):
+def test_the_gate_probes_unmeasured_classes_until_a_rounds_probes_all_pass(monkeypatch, misses, fixable, probed):
     """Validation kernels of classes no fitting kernel is of test the fit where it carries over: one of them missing
-    draws `PROBES` more unmeasured classes, fewer than `PROBES` passing draw the rest; only classes a design can still
-    take inside the region, none with a validation kernel already, and a class it misses is sampled."""
+    draws `PROBES` more unmeasured classes, unless no design left to pick holds its class; fewer than `PROBES` passing
+    draw the rest. Only classes a design can still take inside the region, none with a validation kernel already, in
+    one order; a class a validation kernel misses is sampled."""
     from types import SimpleNamespace
 
     from aie4ml.cost import calibrate
@@ -335,11 +371,13 @@ def test_the_gate_probes_unmeasured_classes_until_a_rounds_probes_all_pass(monke
             (GROUP, 1): held
             + [design(f's{J}', J) for J in (5, 6, 7)]
             + [design('measured', 1), design('outside', 8, Kt=2), design('failed', 9)]
+            + ([design('s3', 3)] if fixable else [])
         },
     )
     sample, probe, missed, _ = calibrate._gate(records, plan, 0.1)
     unprobed = {('single', f'[1, {J}, 4]') for J in (5, 6, 7)}
-    assert len(probe.get((GROUP, 1), set())) == probed and probe.get((GROUP, 1), set()) <= unprobed
+    chosen = probe.get((GROUP, 1), [])
+    assert isinstance(chosen, list) and len(chosen) == probed and set(chosen) <= unprobed
     assert missed == ({f'{MODEL} [1, 3, 4]'} if True in misses else set())
     assert sample == ({(GROUP, 1): {('single', '[1, 3, 4]')}} if True in misses else {})
 
@@ -374,3 +412,51 @@ def test_a_survey_model_is_held_to_its_directed_tiles():
     assert _directed_tiles(directed) == 7
     assert _directed_tiles({'L1': {'ports': {}}}) is None
     assert _directed_tiles({}) is None
+
+
+def test_only_the_transport_vehicle_refits_the_transport(tmp_path, monkeypatch):
+    """Another Dense flavour calibrated alone keeps the transport an earlier run of the vehicle fitted, and its artifact
+    is written with it; with no such run it is refused, naming the vehicle."""
+    from aie4ml.cost import calibrate, transport
+
+    monkeypatch.setattr(calibrate, '_compiler', lambda generation: 'C')
+    monkeypatch.setattr(calibrate.Plan, 'survey', lambda self, only: None)
+    monkeypatch.setattr(calibrate, '_preflight', lambda *_: CHECKED)
+    monkeypatch.setattr(calibrate, '_calibrate_variant', lambda *_: None)
+    monkeypatch.setattr(calibrate, '_fit_transport', lambda *_: pytest.fail('the vehicle alone refits the transport'))
+    saved = []
+    monkeypatch.setattr(calibrate, '_save_artifact', lambda fitted, fit, calibrated: saved.append((fit, calibrated)))
+    part = 'xc2ve3858-ssva2112-2MP-e-S'
+    run = (['dense.b.r.row.v1'], part, {}, {}, tmp_path, 1, 1, 0.1, 1)
+    with pytest.raises(RuntimeError, match=transport.VEHICLE.replace('.', r'\.')):
+        calibrate.calibrate(*run)
+    fit = {'link_latency': 1, 'transport': {'boundary': 50.0, 'lock': 0.0, 'dma': 40.0}}
+    (tmp_path / part / 'C').mkdir(parents=True, exist_ok=True)
+    (tmp_path / part / 'C' / 'transport.json').write_text(json.dumps(fit))
+    calibrate.calibrate(*run)
+    assert saved == [(fit, ['dense.b.r.row.v1'])]
+
+
+def test_a_kept_simulation_stands_only_for_the_sources_it_was_built_from(tmp_path, monkeypatch):
+    """A transport benchmark lists no kernels whose fingerprints would tell a stale project: its simulation is
+    reused only while lowering writes it the sources it was built from."""
+    from types import SimpleNamespace
+
+    from aie4ml.cost import calibrate
+
+    project = tmp_path / 'handoff'
+    (project / 'src').mkdir(parents=True)
+    (project / 'src' / 'graph_plan.h').write_text('as built')
+    (project / calibrate._WRITTEN).write_text(calibrate._written(project))
+    monkeypatch.setattr(calibrate, '_measured', lambda _: {'latency': 1.0, 'interval': 1.0})
+    now = {'graph': 'as built'}
+
+    def lowered(model, directives, part, name, out, written=False):
+        (out / name / 'src').mkdir(parents=True)
+        (out / name / 'src' / 'graph_plan.h').write_text(now['graph'])
+
+    monkeypatch.setattr(calibrate, '_lowered', lowered)
+    plan, design = SimpleNamespace(part='p', model=lambda _: (None, {}, {})), {'name': 'handoff'}
+    assert calibrate._current(plan, design, tmp_path)
+    now['graph'] = 'placed otherwise'
+    assert not calibrate._current(plan, design, tmp_path)

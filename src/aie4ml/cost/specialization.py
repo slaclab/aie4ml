@@ -38,11 +38,13 @@ _COMPILER_DIRS = {'AIE': 'target', 'AIE-ML': 'target_aie_ml', 'AIE-MLV2': 'targe
 
 
 def installed_compiler(generation: str) -> Optional[str]:
-    """The exact AIE compiler the installed Vitis ships for a generation; None without Vitis."""
+    """The exact AIE compiler the installed Vitis ships for a generation; None without Vitis, or with one laid out
+    otherwise."""
     if 'XILINX_VITIS' not in os.environ:
         return None
-    root = Path(os.environ['XILINX_VITIS']) / 'aietools' / 'tps' / 'lnx64' / _COMPILER_DIRS[generation]
-    return (root / 'chessdir' / 'release_version').read_text().split()[1]
+    release = Path(os.environ['XILINX_VITIS']) / 'aietools' / 'tps' / 'lnx64' / _COMPILER_DIRS[generation]
+    release = release / 'chessdir' / 'release_version'
+    return release.read_text().split()[1] if release.is_file() else None
 
 
 def compiled_from(kernel: str, source: str, template: str) -> str:

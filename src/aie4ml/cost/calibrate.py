@@ -29,12 +29,13 @@ import os
 import shutil
 import signal
 import sys
+import tempfile
 import warnings
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Collection, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -127,13 +128,13 @@ def calibrate(
     _known('--region', region, {name for p in plans for name in DESCRIPTORS[p.variant.op_type].features})
     _known('--only', only, {name for p in plans for name in p.space.choices})
     saved = work / 'transport.json'
-    vehicle = next((plan for plan in plans if plan.variant.op_type == transport.VEHICLE), None)
-    if vehicle is None and not saved.exists():
+    vehicle = next((plan for plan in plans if plan.variant.variant_id == transport.VEHICLE), None)
+    fit = json.loads(saved.read_text()) if saved.exists() else None  # an earlier run's on this target
+    if vehicle is None and fit is None:
         raise RuntimeError(
-            f"no {transport.VEHICLE} variant here to fit the target's transport on, nor did an earlier run: "
-            'calibrate one too.'
+            f"{transport.VEHICLE} fits the target's transport, but neither it nor an earlier run calibrated it here: "
+            'calibrate it too.'
         )
-    fit = None if vehicle is not None else json.loads(saved.read_text())  # an earlier run's on this target
     for plan in plans:
         plan.survey({name: value for name, value in only.items() if name in plan.space.choices})
         print(f'{plan.variant.variant_id}: {len(plan.choices)} code groups', flush=True)
@@ -180,7 +181,14 @@ def _calibrate_variant(
     for length in plan.space.lengths:
         for group in plan.choices:
             plan.extend(group, length, FIT, VALIDATE, least=True)
-    plan.adopt(evidence)
+    previous = fitted / f'{variant_id}.json'
+    held_out = (
+        {r['design'] for r in json.loads(previous.read_text())['records'] if r['use'] == 'validate'}
+        if previous.exists()
+        else set()
+    )
+    plan.adopt(evidence, held_out)
+    probe, missed = {}, set()
     for round_ in range(rounds):
         plan.drop(_build(plan, plan.designs(), evidence, threads, False, checked))
         plan.drop(_build(plan, plan.stall_designs(evidence), evidence, threads, True, checked))
@@ -198,16 +206,19 @@ def _calibrate_variant(
         os.replace(fit, fitted / f'{variant_id}.json')
         if not (sample or probe) or round_ == rounds - 1:
             break
+        # each pick is the point farthest from those taken before it: the same order every run picks the same
         for (group, length), wanted in sample.items():
             if None in wanted:  # no fit of any class yet: points far apart
                 plan.extend(group, length, GROW, VALIDATE // 2, least=False)
-            for role, loop in wanted - {None}:
+            for role, loop in sorted(wanted - {None}):
                 plan.extend(group, length, 2, 1, least=False, within=_in_class(proxy, role, loop))
         for (group, length), classes in probe.items():
             for role, loop in classes:
                 plan.extend(group, length, 0, 1, least=False, within=_in_class(proxy, role, loop))
     for key in sorted(missed):  # never estimated by the cost model: the analytic estimate times them
         print(f'  over the gate after {rounds} rounds, left out: {key}', flush=True)
+    if probe:  # their nearest calibrated kernels' schedules estimate them, unchecked
+        print(f'  not accepted after {rounds} rounds: the unmeasured classes of {len(probe)} groups', flush=True)
 
 
 def _preflight(plans: List['Plan'], evidence: 'Evidence', jobs: int, threads: int, generation: str) -> FrozenSet:
@@ -405,20 +416,20 @@ class Plan:
                     return
                 picked[kind].append(self._farthest(taken, candidates))
 
-    def adopt(self, evidence: 'Evidence') -> None:
-        """Fit also on every legal design inside the region the evidence measured and none picked: compiled by an
-        earlier run, it costs no build, and the held-out kernels still judge the fit."""
+    def adopt(self, evidence: 'Evidence', held_out: Collection[str] = ()) -> None:
+        """Take also every legal design inside the region the evidence measured and none picked, compiled by an
+        earlier run at no build now: to fit on, but for those that run held out (`held_out`), held out again."""
         for (group, length), legal in self.surveyed.items():
             picked = self.picked.setdefault((group, length), {'fit': [], 'validate': [], 'least': []})
             taken = {d['name'] for designs in picked.values() for d in designs} | self.failed
-            picked['fit'] += [
-                d
-                for d in legal
-                if d['name'] not in taken
-                and _inside(d, self.region)
-                and evidence.has(d['kernels'], False)
-                and not evidence.refused(d)
-            ]
+            for d in legal:
+                if (
+                    d['name'] not in taken
+                    and _inside(d, self.region)
+                    and evidence.has(d['kernels'], False)
+                    and not evidence.refused(d)
+                ):
+                    picked['validate' if d['name'] in held_out else 'fit'].append(d)
 
     def model(self, design: Dict):
         """A design's ONNX model, directives and simulation inputs."""
@@ -539,29 +550,46 @@ def _variant(variant_id: str):
 def _gate(records: List[Dict], plan: 'Plan', gate: float):
     """A fit on the non-validation kernels, and what it lacks: per group and chain length, the loop classes (role,
     class) to sample -- a class whose validation kernel the fit misses by more than `gate` or cannot estimate -- or
-    None where a role has no fit yet; the unmeasured classes to probe; the classes (`class_key`) a validation kernel
-    finds over the gate. A validation kernel of a class no fitting kernel is of tests the fit where it carries over
-    (its nearest calibrated kernel's schedule): until `PROBES` of them pass in a round none misses, more of the classes
-    lowering reaches inside the region and none calibrated take one validation kernel each, in a fixed random order.
-    A kernel the listing reader cannot count (a call or a branch on data in run) is no evidence either way, and a class
-    of none but such kernels is probed no more."""
+    None where a role has no fit yet; the unmeasured classes to probe, in order; the classes (`class_key`) a
+    validation kernel finds over the gate. A validation kernel of a class no fitting kernel is of tests the fit where
+    it carries over (its nearest calibrated kernel's schedule): until `PROBES` of them pass in a round none misses,
+    more of the classes lowering reaches inside the region and none calibrated take one validation kernel each, in a
+    fixed random order. A miss in a class no design left to pick holds is left out, and draws no more. A kernel the
+    listing reader cannot count (a call or a branch on data in run) is no evidence either way, and a class of none but
+    such kernels is probed no more."""
     fit = _stalled([r for r in records if r['use'] != 'validate'])
     proxy = KernelProxy.calibrate(fit, {plan.variant.variant_id: plan.region}, 0, dict.fromkeys(SETUPS, 0.0))
+    by_key, by_group = {r['key']: r for r in records}, defaultdict(list)
+    for r in records:
+        by_group[r['group']].append(r)
     sample: Dict[Tuple[str, int], set] = defaultdict(set)
-    probe: Dict[Tuple[str, int], set] = {}
+    probe: Dict[Tuple[str, int], List[Tuple[str, str]]] = {}
     missed = set()
     for (group, length), picked in plan.picked.items():
         taken = {d['name'] for ds in picked.values() for d in ds}
         counted, uncounted = defaultdict(int), defaultdict(int)
-        for r in records:
-            if r['group'] == group and r['design'] in taken:
+        for r in by_group[group]:
+            if r['design'] in taken and _inside(r, plan.region):
                 where = _where(proxy, r)
                 if where is not None:
                     (counted if r['static'] is not None else uncounted)[where] += 1
+        pickable, unprobed = set(), set()  # classes a design not yet picked holds; those of them none measured
+        for design in plan.surveyed.get((group, length), []):
+            if design['name'] in taken or design['name'] in plan.failed or not _inside(design, plan.region):
+                continue
+            for kernel in design['kernels']:
+                where = _where(proxy, {**kernel, 'group': group})
+                if where is None:
+                    continue
+                pickable.add(where)
+                if where[1] in proxy.models[_model_key(kernel['variant'], kernel['role'], group)]['classes']:
+                    continue
+                if not counted[where] and uncounted[where] < 2:  # two compiled, neither read as a count: no more
+                    unprobed.add(where)
         carried = Counter()  # validation kernels of unmeasured classes, by whether they miss the gate
         for design in picked['validate']:
             for kernel in design['kernels']:
-                record = next((r for r in records if r['key'] == kernel['key']), None)
+                record = by_key.get(kernel['key'])
                 if record is None or record['static'] is None:
                     continue
                 where = _where(proxy, record)
@@ -571,26 +599,15 @@ def _gate(records: List[Dict], plan: 'Plan', gate: float):
                     continue
                 key = _model_key(record['variant'], record['role'], group)
                 over = abs(held / record['static'] - 1) > gate
-                if where[1] not in proxy.models[key]['classes']:
+                if where[1] not in proxy.models[key]['classes'] and (not over or where in pickable):
                     carried[over] += 1
                 if over:
                     sample[group, length].add(where)
                     missed.add(class_key(key, where[1]))
-        unprobed = set()
-        for design in plan.surveyed.get((group, length), []):
-            if design['name'] in taken or design['name'] in plan.failed or not _inside(design, plan.region):
-                continue
-            for kernel in design['kernels']:
-                where = _where(proxy, {**kernel, 'group': group})
-                model = proxy.models.get(_model_key(kernel['variant'], kernel['role'], group))
-                if where is None or where[1] in model['classes']:
-                    continue
-                if not counted[where] and uncounted[where] < 2:  # two compiled, neither read as a count: no more
-                    unprobed.add(where)
         wanted = PROBES if carried[True] else PROBES - carried[False]
         order = sorted(unprobed, key=lambda w: hashlib.sha256(json.dumps([group, length, *w]).encode()).digest())
         if wanted > 0 and order:
-            probe[group, length] = set(order[:wanted])
+            probe[group, length] = order[:wanted]
     return {key: wanted for key, wanted in sample.items() if wanted}, probe, missed, proxy
 
 
@@ -724,16 +741,17 @@ def _build(
     projects: bool = False,
 ) -> set:
     """Build each design whose kernels the evidence lacks -- compile-only, or simulated -- and add what it showed;
-    with `projects`, also each simulated design whose measurement cannot be read, the only test of a transport
-    benchmark, whose kernels no survey lists. Compile-only designs, and simulated ones whose kernels may carry their
-    cycles over (`Evidence.carries`), are built `BATCH` to a compile first, and alone where a batch did not give
-    what they need: one of them failed, or they lowered otherwise together. Returns the designs that failed, ever."""
+    with `projects`, also each simulated design whose project holds no simulation of it as it lowers now (`_current`):
+    a transport benchmark lists no kernels, and a measured latency stands on more than they were compiled from.
+    Compile-only designs, and simulated ones whose kernels may carry their cycles over (`Evidence.carries`), are built
+    `BATCH` to a compile first, and alone where a batch did not give what they need: one of them failed, or they
+    lowered otherwise together. Returns the designs that failed, ever."""
     todo, gone = {}, set()
     out = evidence.path.parent / 'designs'
     for design in designs:
         simulated = simulate or design.get('simulate', False)
         known = evidence.has(design['kernels'], simulated)
-        if projects and not evidence.refused(design) and _measured(out / design['name']) is None:
+        if projects and not evidence.refused(design) and not _current(plan, design, out):
             gone.add(design['name'])
         if known and design['name'] not in gone:
             continue
@@ -767,6 +785,7 @@ def _build(
                         'fingerprints': source_fingerprints(k['kernel'], k['template']),
                     }
                     for k in design['kernels']
+                    if evidence.measured(k) is None  # one compiled before keeps its record: its design failed, not it
                 }
                 failed.add(design['name'])
             except UNBUILT:  # lowering, placing it, refuses what it surveyed: no evidence of its kernels
@@ -818,6 +837,8 @@ def _kernels(job, out: Path) -> Dict[str, Dict]:
     warnings.filterwarnings('ignore')
     shutil.rmtree(out / name, ignore_errors=True)
     m = _lowered(model, directives, part, name, out, written=True)
+    if simulate:
+        (out / name / _WRITTEN).write_text(_written(out / name))
     m.build('all' if simulate else 'compile', jobs=threads, log_to_stdout=False)
     if simulate:
         with _quiet():
@@ -860,6 +881,30 @@ def _kernels(job, out: Path) -> Dict[str, Dict]:
             'cycles': cycles,
         }
     return found
+
+
+_WRITTEN = 'written.sha256'  # a simulated project's `_written`, as it was built
+
+
+def _written(project: Path) -> str:
+    """A digest of the sources aie4ml wrote a project from, which its build and simulation stand on."""
+    digest = hashlib.sha256()
+    written = [*(project / 'src').rglob('*'), *(project / name for name in ('aie.cfg', 'app.cpp', 'Makefile'))]
+    for path in sorted(written):
+        if path.is_file():
+            digest.update(path.relative_to(project).as_posix().encode())
+            digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
+def _current(plan: 'Plan', design: Dict, out: Path) -> bool:
+    """Whether out/<name> holds a simulation (`_measured`) of the design as lowering writes it now."""
+    project = out / design['name']
+    if _measured(project) is None or not (project / _WRITTEN).exists():
+        return False
+    with tempfile.TemporaryDirectory(dir=out) as scratch:
+        _lowered(*plan.model(design)[:2], plan.part, design['name'], Path(scratch), written=True)
+        return _written(Path(scratch) / design['name']) == (project / _WRITTEN).read_text()
 
 
 def _measured(project: Path) -> Optional[Dict[str, float]]:
@@ -915,7 +960,7 @@ def _quiet():
 def _compiler(generation: str) -> str:
     compiler = installed_compiler(generation)
     if compiler is None:
-        raise RuntimeError('calibration compiles kernels: source the Vitis settings first.')
+        raise RuntimeError('calibration compiles kernels: source the settings of a Vitis that ships its compiler.')
     return compiler
 
 

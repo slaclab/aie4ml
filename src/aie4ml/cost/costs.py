@@ -120,7 +120,12 @@ class Costs:
             return (), None, f'{inst.variant.op_type} has no cost descriptor.'
         by_role = {role: self.proxy.cost(spec, role) for role in set(spec.roles)}
         refused = sorted({cost.refusal for cost in by_role.values() if cost.refusal})
-        return (spec.roles, None, '; '.join(refused)) if refused else (spec.roles, by_role, None)
+        if refused:
+            return spec.roles, None, '; '.join(refused)
+        words = sorted({cost.cascade[0] for cost in by_role.values() if cost.cascade})
+        if len(words) > 1:  # each role's words are fitted apart: kernels that disagree make no chain to time
+            return spec.roles, None, f'its chain roles move {words} cascade words, not one count.'
+        return spec.roles, by_role, None
 
 
 def costs(device, proxy: Optional[KernelProxy] = None) -> Costs:

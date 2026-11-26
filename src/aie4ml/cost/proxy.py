@@ -95,6 +95,12 @@ class KernelProxy:
                 refusal = f'no cost model for {role} kernels of {variant} {group}.'
         if refusal is None:
             refusal = _recompiled(spec, model)
+        if refusal is None and (  # the descriptor (cost.variants), which no fingerprint covers, changed since
+            len(trips) != len(model['thresholds'])
+            or not set(self.regions[variant]) <= set(features)
+            or (model['words'] is not None and len(model['words']) != len(_terms(features)))
+        ):
+            refusal = f'{variant}: its cost descriptor counts other loops or features than it was calibrated with.'
         if refusal is None:
             below = [
                 f'{n}={features[n]} < {least}' for n, least in self.regions[variant].items() if features[n] < least

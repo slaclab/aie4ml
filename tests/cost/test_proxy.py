@@ -137,6 +137,10 @@ def test_the_proxy_refuses_what_it_was_not_calibrated_for():
     assert 'no cost model for last' in proxy.cost(_spec(2, 4, 8), 'last').refusal
     with pytest.raises(ValueError, match='simulated alone'):
         _proxy([r for r in _calibration() if r['cycles'] is None])
+    # a cost descriptor counting other loops or features than when it was calibrated: no fingerprint covers it
+    spec = _spec(2, 5, 9)
+    for changed in ({'trips': (2, 5)}, {'features': {**spec.features, 'X': 4}}):
+        assert 'descriptor' in proxy.cost(SimpleNamespace(**{**vars(spec), **changed}), 'single').refusal
 
 
 def test_each_loop_the_compiler_drops_at_one_trip_makes_its_own_schedule():

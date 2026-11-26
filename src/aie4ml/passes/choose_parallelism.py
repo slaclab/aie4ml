@@ -424,6 +424,13 @@ class ChooseParallelism(AIEPass):
             f'{"" if not doubts else ", not proven the best: " + doubts[0]}.',
             flush=True,
         )
+        analytic = sorted(name for names in built.ir.physical.timing.get('analytic', {}).values() for name in names)
+        if analytic:
+            print(
+                f'[aie4ml] Timed by the analytic estimate, which no calibrated cost model backs: {", ".join(analytic)} '
+                '(why: aie_pipeline.json, timing).',
+                flush=True,
+            )
         traded = None  # by criterion, the fastest design's cycles and the design's, where a trade took it
         if design is not fastest[1]:
             traded = {name: [int(getattr(fastest[1], name)), int(getattr(design, name))] for name in PLACED[:2]}
@@ -1275,10 +1282,10 @@ class _Search:
                     f"choose_parallelism: placement estimates {name} {estimate[name]} below the search's bound "
                     f'{getattr(bound, name)}: the two estimate the design apart.'
                 )
-        placed = replace(bound, copies=int(estimate['copies']), **{name: int(timing[name]) for name in timing})
+        placed = replace(bound, copies=int(estimate['copies']), **{name: int(timing[name]) for name in PLACED[:2]})
         if not estimate['proven']:
             self.shared.doubts.append('a placement was not proven the best within AIEConfig PlacerTime')
-        below = [name for name in timing if getattr(placed, name) < getattr(bound, name)]
+        below = [name for name in PLACED[:2] if getattr(placed, name) < getattr(bound, name)]
         if below:
             self.shared.doubts.append(f'a design simulated below its bound ({", ".join(below)}): cuts by it unproven')
         return placed

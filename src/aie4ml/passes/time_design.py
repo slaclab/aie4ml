@@ -15,6 +15,10 @@ class TimeDesign(AIEPass):
 
     def transform(self, model_or_ctx) -> bool:
         ctx = get_backend_context(model_or_ctx)
-        latency, interval = costs(ctx.device).timing(ctx.ir)
+        cost = costs(ctx.device)
+        latency, interval = cost.timing(ctx.ir)
         ctx.ir.physical.timing = {'latency': round(latency), 'interval': round(interval)}
+        analytic = cost.uncalibrated(ctx.ir.execution)
+        if analytic:  # ops no calibrated cost model covers, by why: the analytic estimate, a ranking, times them
+            ctx.ir.physical.timing['analytic'] = {reason: list(names) for reason, names in analytic.items()}
         return True

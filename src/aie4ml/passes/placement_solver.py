@@ -354,7 +354,7 @@ class _Model:
         for name, spec in specs.items():
             model.Add(ready[name] >= spec.arrival[0] + spec.cycles)
             model.Add(latency >= ready[name] + spec.departure[0])
-            model.Add(interval >= max(spec.cycles, spec.arrival[1], spec.departure[1]))
+            model.Add(interval >= max(spec.interval, spec.arrival[1], spec.departure[1]))
         copies, pairs = [], 0
         for edge in graph.edges:
             held = [self.held.get((edge.dst, edge.dst_group, dst_port)) for _, dst_port in edge.port_pairs]

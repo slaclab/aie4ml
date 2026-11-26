@@ -44,7 +44,7 @@ def _two_into_one(**edge):
 
     def op(name, h, locations, cycles):
         rect = Rect(1, h, buffer_locations=lambda _row: locations)
-        return NodeSpec(name, rect, outputs=frozenset({'out1'}), cycles=cycles)
+        return NodeSpec(name, rect, outputs=frozenset({'out1'}), cycles=cycles, interval=cycles)  # one kernel each
 
     top = (BufferLocation('out1', 0, 0, 3, (0, 3)),)
     reads = (BufferLocation('inA', 0, 0, 0, (0, 3), reader=(0, 0)), BufferLocation('inB', 0, 0, 0, (1, 2), (0, 0)))

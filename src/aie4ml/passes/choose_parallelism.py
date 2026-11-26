@@ -607,8 +607,9 @@ class _Search:
     # -- one layer and its legs ----------------------------------------------------------------------
 
     def _resolve(self, node: OpNode, option, live: Dict[str, Any]):
-        """(kernels, tiles, cycles) for `node` under `option` -- the layout converters it needs, then its own
-        instance, and each one's estimated cycles -- or None when resolution refuses it; per input arrival."""
+        """(kernels, tiles, cycles, intervals) for `node` under `option` -- the layout converters it needs, then its
+        own instance, and each one's latency and steady interval (`Costs.cycles`, `Costs.interval`) -- or None when
+        resolution refuses it; per input arrival."""
         inputs = {t.name: live[t.name] for t in node.inputs if t.name in live}
         arrival = tuple((t, self._signature(i, t)) for t, i in inputs.items())
         key = (node.name, self._option_keys[id(option)], arrival)
@@ -625,7 +626,8 @@ class _Search:
                 self.values.setdefault(target, ExecutionValue(target, producer=converter.name))
             tiles = sum(kernel.config.parallelism.tiles for kernel in kernels)
             cycles = tuple(self.costs.cycles(kernel) for kernel in kernels)
-            resolved = (tuple(kernels), tiles, cycles)
+            intervals = tuple(self.costs.interval(kernel) for kernel in kernels)
+            resolved = (tuple(kernels), tiles, cycles, intervals)
         except ConfigRefused as refusal:
             self.refusals[node.name][str(refusal)] += 1
             resolved = None
@@ -878,7 +880,7 @@ class _Search:
         resolved = self._resolve(node, option, live)
         if resolved is None:
             return None
-        kernels, tiles, cycles = resolved
+        kernels, tiles, cycles, intervals = resolved
         own = self._own_legs(node, kernels, live)
         if isinstance(own, str):
             return None
@@ -927,7 +929,7 @@ class _Search:
             memtile=sum(facts.memtile for _, _, facts in legs) + sum(facts.memtile for _, facts in leaving),
             copies=sum(facts.unshared for _, _, facts in legs),
             legs=tuple(cc for _, facts in every for cost in (facts.own, facts.shared or facts.own) for cc in cost[1:]),
-            slowest=max((*cycles, *(cc for kernel in costs for *_, cc in kernel), *(cc for _, cc in departure))),
+            slowest=max((*intervals, *(cc for kernel in costs for *_, cc in kernel), *(cc for _, cc in departure))),
             delays=_delays(kernels, cycles, [[cost[:2] for cost in kernel] for kernel in costs], None),
             departure=max((cc for cc, _ in departure), default=0),
             arrivals=tuple(arrivals),

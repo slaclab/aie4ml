@@ -43,6 +43,12 @@ class Chain:
     timelines: Sequence[Timeline]
     wrappers: Sequence[float]
 
+    def interval(self, link: Link) -> float:
+        """Its steady cycles per call (`chain.interval`): a lone kernel's call and wrapper."""
+        if len(self.blocks) > 1:
+            return interval(self.timelines, self.wrappers, link)
+        return self.timelines[0][0][0] + self.wrappers[0]
+
 
 @dataclass(frozen=True)
 class Transport:
@@ -235,13 +241,7 @@ def timing(chains: Sequence[Chain], handoffs: Sequence[Edge], link: Link, transp
     latency = inference(0)
     # filled once an inference no longer waits for those before it to leave: twice the latency's worth of them at
     # the slowest kernel or copy alone, then `PERIODS` more to average
-    slowest = max(
-        [
-            interval(c.timelines, c.wrappers, link) if len(c.blocks) > 1 else c.timelines[0][0][0] + c.wrappers[0]
-            for c in chains
-        ]
-        + [busy(key) for key in copies]
-    )
+    slowest = max([c.interval(link) for c in chains] + [busy(key) for key in copies])
     filled = 2 * math.ceil(latency / slowest)
     left = [inference(k) for k in range(1, filled + PERIODS + 1)]
     return latency, (left[-1] - left[-1 - PERIODS]) / PERIODS

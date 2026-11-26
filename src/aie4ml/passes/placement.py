@@ -55,6 +55,7 @@ class NodeSpec:
     anchor: Optional[Tuple[int, int]] = None  # local device coordinates
     outputs: frozenset = frozenset()  # its output port groups: their unshared buffers take an MM2S channel
     cycles: int = 0  # one call of its kernels (`Costs.cycles`)
+    interval: int = 0  # their steady cycles per call (`Costs.interval`)
     arrival: Tuple[int, int] = (0, 0)  # (latency, interval) of its slowest leg from the graph's inputs
     departure: Tuple[int, int] = (0, 0)  # the same of its legs to the graph's outputs
 
@@ -456,6 +457,7 @@ def _build_graph(ctx, col_offset: int, row_offset: int) -> GraphSpec:
             anchor=anchor,
             outputs=frozenset(binding.group for binding in inst.ports.outputs.values()),
             cycles=cost.cycles(inst),
+            interval=cost.interval(inst),
             arrival=boundary[inst.name][0],
             departure=boundary[inst.name][1],
         )

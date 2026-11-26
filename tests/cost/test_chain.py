@@ -62,3 +62,19 @@ def test_words_in_flight_bound_the_pace():
 def test_kernels_that_disagree_on_words_are_refused():
     with pytest.raises(ScheduleUnavailable, match='different numbers of cascade words'):
         interval([WRITER, READER[1:]], [0, 0], Link(7, 4))
+
+
+def test_a_chains_interval_is_its_slower_stage_not_its_first_call():
+    """A scores stage writing its probabilities last and a values stage reading them first, as an attention head
+    runs: a first call takes both stages, but calls overlap, so the interval the design search bounds and placement
+    ranks (`Costs.interval`, as `design.timing` paces chains) is the slower stage's -- not the first call
+    (`Costs.cycles`)."""
+    from aie4ml.cost.design import Chain
+
+    link = Link(7, 4)
+    head = Chain(
+        ['head.kk[0]', 'head.kk[1]'], [[(600.0, 'write'), (0.0, 'end')], [(1.0, 'read'), (600.0, 'end')]], [10, 10]
+    )
+    assert first_call(head.timelines, head.wrappers, link) == 10 + 600 + 7 + 600
+    assert head.interval(link) == 10 + 1 + 600
+    assert Chain(['add.kk[0]'], [[(50.0, 'end')]], [4]).interval(link) == 54

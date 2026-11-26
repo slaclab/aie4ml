@@ -120,6 +120,8 @@ class DeviceSpec:
         generation = str(require(cfg, 'Generation'))
         if generation not in ('AIE', 'AIE-ML', 'AIE-MLV2'):
             raise ValueError(f'Unknown AIE generation {generation!r}; expected "AIE", "AIE-ML" or "AIE-MLV2".')
+        if ('MemTile' in cfg) != ('MemTile' in require(cfg, 'Dma')):  # a device's memory tiles: both, or neither
+            raise ValueError(f'Device {platform!r} gives its memory tiles without their DMA, or the DMA alone.')
 
         def dma(entry: Dict[str, Any], memtile: bool) -> DmaSpec:
             if memtile:
@@ -182,7 +184,7 @@ class DeviceSpec:
             max_mem_out_ports=int(require(cfg, 'MaxMemTileOutPorts')),
             vector_bytes=int(require(cfg, 'VectorBytes')),
             int8_macs_per_cycle=int(require(cfg, 'Int8MacsPerCycle')),
-            has_memtile=bool(require(cfg, 'HasMemTile')),
+            has_memtile='MemTile' in cfg,
             bank_count=int(require(cfg, 'BankCount')),
             tile_mem_bytes=int(require(cfg, 'TileMemBytes')),
             cascade_layout=str(require(cfg, 'CascadeLayout')),

@@ -1,0 +1,387 @@
+"""hls4ml/plain-Keras frontend: test activation layers through the AIE backend."""
+
+import os
+import random
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from aie4ml.errors import ConfigRefused
+
+keras = pytest.importorskip('keras')
+FIXTURES = Path(__file__).resolve().parents[1] / 'fixtures' / 'activation'
+# platform override for local toolchains; unset -> the backend's default
+_PART_KW = {'part': os.environ['AIE4ML_TEST_PART']} if os.environ.get('AIE4ML_TEST_PART') else {}
+
+SEED = 123
+random.seed(SEED)
+np.random.seed(SEED)
+keras.utils.set_random_seed(SEED)
+
+
+def _require_vitis():
+    if 'XILINX_VITIS' not in os.environ:
+        pytest.skip('AMD Vitis not found (XILINX_VITIS not set)')
+
+
+def _imports():
+    np = pytest.importorskip('numpy')
+    hls4ml = pytest.importorskip('hls4ml')
+    keras = pytest.importorskip('keras')
+    return np, hls4ml, keras
+
+
+def _within_one_code(y, ref):
+    return int(np.max(np.abs(np.asarray(y, np.int64) - np.asarray(ref, np.int64)))) <= 1
+
+
+@pytest.mark.aie_ir
+@pytest.mark.requires_vitis
+def test_aie_compile_x86_sim_tanh(tmp_path: Path):
+    """
+    Plain Keras Dense -> Activation('tanh') -> Dense model, AIE backend + Vitis compile + x86 functional simulation.
+    Tests that the activation.horner.v1 family resolves and builds correctly.
+    """
+    _require_vitis()
+
+    np, hls4ml, keras = _imports()
+
+    # Build the plain Keras model (not QKeras)
+    model = keras.Sequential(
+        [
+            keras.layers.Input(shape=(16,)),
+            keras.layers.Dense(16, name='dense0'),
+            keras.layers.Activation('tanh', name='act_tanh'),
+            keras.layers.Dense(16, name='dense1'),
+        ]
+    )
+    model.compile(optimizer='adam', loss='mse')
+
+    # Configure with explicit ap_fixed<16,6> precision for all layers
+    cfg = hls4ml.utils.config_from_keras_model(
+        model, granularity='name', default_precision='ap_fixed<16,6>', backend='aie'
+    )
+
+    # Force precision explicitly for all layers (avoid auto-width-inference ValueError)
+    for name in ['dense0', 'act_tanh', 'dense1']:
+        cfg['LayerName'][name]['Precision'] = {'result': 'ap_fixed<16,6>'}
+
+    # Convert to AIE
+    outdir = tmp_path / 'proj_tanh_smoke'
+    aie_model = hls4ml.converters.convert_from_keras_model(
+        model,
+        hls_config=cfg,
+        output_dir=str(outdir),
+        backend='aie',
+        project_name='proj_tanh_smoke',
+        batch_size=1,
+        **_PART_KW,
+    )
+
+    # Compile and run on x86sim
+    aie_model.compile()
+
+    # Generate input: one batch, values in [-1, 1]
+    rng = np.random.default_rng(SEED)
+    x = (rng.random((1, 16), dtype=np.float32) * 2.0) - 1.0
+
+    # Run predictions. The AIE design always emits a fixed row count set by its own tiling
+    # (observed 8 here for batch_size=1), independent of the input batch -- test_hls4ml_dense.py's
+    # test_aie_compile_x86_sim does the same `[:batch]` slice for the same reason.
+    y_aie = aie_model.predict(x, simulator='x86')
+    y_aie = y_aie[: x.shape[0]]
+    y_ref = model.predict(x, verbose=0)
+
+    # Only check shape, no tolerance on the diff yet
+    assert y_aie.shape == y_ref.shape
+
+
+@pytest.mark.aie_ir
+@pytest.mark.requires_vitis
+def test_aie_compile_x86_sim_linear(tmp_path: Path):
+    """
+    Negative control: same Dense -> Activation('linear') -> Dense model.
+    Linear activation is contracted out, so this exercises a different path (no activation family node).
+    Used to verify that the tanh test is not measuring Dense-only error.
+    """
+    _require_vitis()
+
+    np, hls4ml, keras = _imports()
+
+    # Build the plain Keras model with linear activation (negative control)
+    model = keras.Sequential(
+        [
+            keras.layers.Input(shape=(16,)),
+            keras.layers.Dense(16, name='dense0'),
+            keras.layers.Activation('linear', name='act_linear'),
+            keras.layers.Dense(16, name='dense1'),
+        ]
+    )
+    model.compile(optimizer='adam', loss='mse')
+
+    # Configure with explicit ap_fixed<16,6> precision for all layers
+    cfg = hls4ml.utils.config_from_keras_model(
+        model, granularity='name', default_precision='ap_fixed<16,6>', backend='aie'
+    )
+
+    # Force precision explicitly for all layers
+    for name in ['dense0', 'act_linear', 'dense1']:
+        cfg['LayerName'][name]['Precision'] = {'result': 'ap_fixed<16,6>'}
+
+    # Convert to AIE
+    outdir = tmp_path / 'proj_linear_smoke'
+    aie_model = hls4ml.converters.convert_from_keras_model(
+        model,
+        hls_config=cfg,
+        output_dir=str(outdir),
+        backend='aie',
+        project_name='proj_linear_smoke',
+        batch_size=1,
+        **_PART_KW,
+    )
+
+    # Compile and run on x86sim
+    aie_model.compile()
+
+    # Generate input: one batch, values in [-1, 1]
+    rng = np.random.default_rng(SEED)
+    x = (rng.random((1, 16), dtype=np.float32) * 2.0) - 1.0
+
+    # Run predictions (see tanh test above for the row-count note).
+    y_aie = aie_model.predict(x, simulator='x86')
+    y_aie = y_aie[: x.shape[0]]
+    y_ref = model.predict(x, verbose=0)
+
+    # Only check shape, no tolerance on the diff yet
+    assert y_aie.shape == y_ref.shape
+
+
+@pytest.mark.aie_ir
+def test_resolve_rejects_negative_shift_gelu(tmp_path: Path):
+    """gelu's residual out_q cap (frac-1 when the tail is live) can land
+    BELOW the declared output frac -- at ap_fixed<16,6> (frac=10) this is out_q=9 < 10,
+    shift=-1. The family must refuse this at resolve time, not silently produce a wrong out_q.
+    """
+    np, hls4ml, keras = _imports()
+
+    model = keras.Sequential(
+        [
+            keras.layers.Input(shape=(16,)),
+            keras.layers.Dense(16, name='dense0'),
+            keras.layers.Activation('gelu', name='act_gelu'),
+            keras.layers.Dense(16, name='dense1'),
+        ]
+    )
+    model.compile(optimizer='adam', loss='mse')
+    cfg = hls4ml.utils.config_from_keras_model(
+        model, granularity='name', default_precision='ap_fixed<16,6>', backend='aie'
+    )
+    for name in ['dense0', 'act_gelu', 'dense1']:
+        cfg['LayerName'][name]['Precision'] = {'result': 'ap_fixed<16,6>'}
+
+    with pytest.raises(ConfigRefused, match='would need a widen'):
+        hls4ml.converters.convert_from_keras_model(
+            model,
+            hls_config=cfg,
+            output_dir=str(tmp_path / 'proj_negshift'),
+            backend='aie',
+            project_name='proj_negshift',
+            batch_size=1,
+            **_PART_KW,
+        )
+
+
+@pytest.mark.aie_ir
+def test_resolve_rejects_degree_over_cap(tmp_path: Path):
+    """An explicit horner_degree directive beyond the measured accuracy cap must be
+    refused at resolve time. The hls4ml frontend does not currently wire a 'horner_degree'
+    LayerName config key through to the family's directives (a separate, pre-existing gap, not
+    this task's to fix) -- so this re-resolves the REAL node/device/input_contracts a normal
+    conversion already produced, the same pattern tests/ops/test_conv2d_pool.py uses to probe
+    one variant's resolve() directly.
+    """
+    from aie4ml.ir import get_backend_context
+    from aie4ml.op_impls import get_family_resolver_registry
+
+    np, hls4ml, keras = _imports()
+
+    model = keras.Sequential(
+        [
+            keras.layers.Input(shape=(16,)),
+            keras.layers.Dense(16, name='dense0'),
+            keras.layers.Activation('tanh', name='act_tanh'),
+            keras.layers.Dense(16, name='dense1'),
+        ]
+    )
+    model.compile(optimizer='adam', loss='mse')
+    cfg = hls4ml.utils.config_from_keras_model(
+        model, granularity='name', default_precision='ap_fixed<16,6>', backend='aie'
+    )
+    for name in ['dense0', 'act_tanh', 'dense1']:
+        cfg['LayerName'][name]['Precision'] = {'result': 'ap_fixed<16,6>'}
+
+    aie_model = hls4ml.converters.convert_from_keras_model(
+        model,
+        hls_config=cfg,
+        output_dir=str(tmp_path / 'proj_capprobe'),
+        backend='aie',
+        project_name='proj_capprobe',
+        batch_size=1,
+        **_PART_KW,
+    )
+    ctx = get_backend_context(aie_model)
+    node = next(n for n in ctx.ir.logical.nodes if n.op_type == 'activation')
+    in_tensor_name = node.inputs[0].name
+    input_contracts = {in_tensor_name: ctx.ir.execution.tensor_contracts[in_tensor_name]}
+
+    resolver = get_family_resolver_registry().get('activation')
+    with pytest.raises(ConfigRefused, match='exceeds the measured cap'):
+        config, variant = resolver.resolve(node, ctx.device, {'horner_degree': 10}, input_contracts)
+        variant.validate_config(node, config, ctx.device)
+
+
+@pytest.mark.aie_ir
+def test_unfused_relu_keeps_the_fused_only_refusal(tmp_path: Path):
+    """A relu its producer cannot fuse (here another activation) is refused by name, as without this family."""
+    np, hls4ml, keras = _imports()
+
+    model = keras.Sequential(
+        [
+            keras.layers.Input(shape=(16,)),
+            keras.layers.Dense(16, name='dense0'),
+            keras.layers.Activation('tanh', name='act_tanh'),
+            keras.layers.Activation('relu', name='act_relu'),
+            keras.layers.Dense(16, name='dense1'),
+        ]
+    )
+    model.compile(optimizer='adam', loss='mse')
+    cfg = hls4ml.utils.config_from_keras_model(
+        model, granularity='name', default_precision='ap_fixed<16,6>', backend='aie'
+    )
+    for name in ['dense0', 'act_tanh', 'act_relu', 'dense1']:
+        cfg['LayerName'][name]['Precision'] = {'result': 'ap_fixed<16,6>'}
+
+    with pytest.raises(NotImplementedError, match=r'act_relu_aie: no kernel runs a relu on its own'):
+        hls4ml.converters.convert_from_keras_model(
+            model,
+            hls_config=cfg,
+            output_dir=str(tmp_path / 'proj_relu_unfused'),
+            backend='aie',
+            project_name='proj_relu_unfused',
+            batch_size=1,
+            **_PART_KW,
+        )
+
+
+def _identity_sandwich(np, keras, act, features=16):
+    model = keras.Sequential(
+        [
+            keras.layers.Input(shape=(features,)),
+            keras.layers.Dense(features, name='dense0'),
+            keras.layers.Activation(act, name='act'),
+            keras.layers.Dense(features, name='dense1'),
+        ]
+    )
+    model.compile(optimizer='adam', loss='mse')
+    for n in ('dense0', 'dense1'):
+        model.get_layer(n).set_weights([np.eye(features, dtype=np.float32), np.zeros(features, dtype=np.float32)])
+    return model
+
+
+def _identity_sandwich_predict(hls4ml, np, model, outdir, project, features=16):
+    batch = 65536 // (256 * features)
+    cfg = hls4ml.utils.config_from_keras_model(
+        model, granularity='name', default_precision='ap_fixed<16,6>', backend='aie'
+    )
+    for name in ['dense0', 'act', 'dense1']:
+        cfg['LayerName'][name]['Precision'] = {'result': 'ap_fixed<16,6>'}
+    aie_model = hls4ml.converters.convert_from_keras_model(
+        model,
+        hls_config=cfg,
+        output_dir=str(outdir),
+        backend='aie',
+        project_name=project,
+        batch_size=batch,
+        iterations=256,
+        **_PART_KW,
+    )
+    aie_model.compile()
+    X = np.arange(-32768, 32768, dtype=np.int16).reshape(256, batch, features)
+    y = aie_model.predict(X, simulator='x86', quantize_in=False, dequantize_out=False)
+    y = np.asarray(y).reshape(-1).astype(np.int64)
+    assert y.size == 65536
+    return y
+
+
+def _identity_linear_check(np, hls4ml, keras, outdir, project, features):
+    codes = np.arange(-32768, 32768, dtype=np.int64)
+    model = _identity_sandwich(np, keras, 'linear', features)
+    y = _identity_sandwich_predict(hls4ml, np, model, outdir, project, features)
+
+    n = int(np.count_nonzero(y != codes))
+    print(f'F{features} linear: mismatches={n}/65536')
+    assert n == 0
+
+
+def _identity_tanh_check(np, hls4ml, keras, outdir, project, features):
+    codes = np.arange(-32768, 32768, dtype=np.int64)
+    fx = np.load(FIXTURES / 'tanh_int16_frac10_horner_d7.npz')
+    golden = fx['golden'].astype(np.int64)
+    raw = fx['raw'].astype(np.int64)
+
+    model = _identity_sandwich(np, keras, 'tanh', features)
+    y = _identity_sandwich_predict(hls4ml, np, model, outdir, project, features)
+
+    d = y - golden
+    n_mismatch = int(np.count_nonzero(d))
+    max_delta = int(np.max(np.abs(d)))
+    print(f'F{features} tanh: n_mismatch={n_mismatch} max_delta={max_delta}')
+    hist = {}
+    for v in d[d != 0].tolist():
+        hist[int(v)] = hist.get(int(v), 0) + 1
+    print(f'F{features} tanh hist: {dict(sorted(hist.items()))}')
+    print(f'F{features} negctl: max|y-raw|={int(np.max(np.abs(y - raw)))}')
+    print(f'F{features} fp64: max|y/1024 - tanh(x/1024)|={float(np.max(np.abs(y / 1024.0 - np.tanh(codes / 1024.0))))}')
+
+    assert _within_one_code(y, golden)
+    assert not _within_one_code(y, raw)
+
+
+@pytest.mark.aie_ir
+@pytest.mark.requires_vitis
+def test_aie_x86_identity_linear_control(tmp_path: Path):
+    """Identity sandwich with a linear activation must return every int16 code unchanged."""
+    _require_vitis()
+    np, hls4ml, keras = _imports()
+    _identity_linear_check(np, hls4ml, keras, tmp_path / 'proj_id_linear_f16', 'proj_id_linear_f16', 16)
+
+
+@pytest.mark.aie_ir
+@pytest.mark.requires_vitis
+def test_aie_x86_identity_tanh_vs_fixture(tmp_path: Path):
+    """Identity sandwich with tanh, judged against the committed fixture (within 1 code at frac 10)."""
+    _require_vitis()
+    np, hls4ml, keras = _imports()
+    _identity_tanh_check(np, hls4ml, keras, tmp_path / 'proj_id_tanh_f16', 'proj_id_tanh_f16', 16)
+
+
+@pytest.mark.aie_ir
+@pytest.mark.requires_vitis
+def test_aie_x86_identity_linear_control_f32(tmp_path: Path):
+    """32-feature identity sandwich (32-lane kernel on AIE-ML), linear activation.
+
+    Every int16 code comes back unchanged.
+    """
+    _require_vitis()
+    np, hls4ml, keras = _imports()
+    _identity_linear_check(np, hls4ml, keras, tmp_path / 'proj_id_linear_f32', 'proj_id_linear_f32', 32)
+
+
+@pytest.mark.aie_ir
+@pytest.mark.requires_vitis
+def test_aie_x86_identity_tanh_vs_fixture_f32(tmp_path: Path):
+    """32-feature identity sandwich (32-lane kernel on AIE-ML) with tanh, within 1 code of the committed fixture."""
+    _require_vitis()
+    np, hls4ml, keras = _imports()
+    _identity_tanh_check(np, hls4ml, keras, tmp_path / 'proj_id_tanh_f32', 'proj_id_tanh_f32', 32)

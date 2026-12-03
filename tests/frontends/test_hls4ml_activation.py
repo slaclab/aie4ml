@@ -385,3 +385,127 @@ def test_aie_x86_identity_tanh_vs_fixture_f32(tmp_path: Path):
     _require_vitis()
     np, hls4ml, keras = _imports()
     _identity_tanh_check(np, hls4ml, keras, tmp_path / 'proj_id_tanh_f32', 'proj_id_tanh_f32', 32)
+
+
+# sweep -> (Dense0 weight scale, activation input per int16 code c at frac 16)
+_INT32_SWEEPS = {'coarse': (1.0, 64), 'fine': (1.0 / 64, 1)}
+
+
+def _int32_widening_model(np, keras, act, features, scale):
+    model = keras.Sequential(
+        [
+            keras.layers.Input(shape=(features,)),
+            keras.layers.Dense(features, name='dense0'),
+            keras.layers.Activation(act, name='act'),
+        ]
+    )
+    model.compile(optimizer='adam', loss='mse')
+    model.get_layer('dense0').set_weights(
+        [np.eye(features, dtype=np.float32) * scale, np.zeros(features, dtype=np.float32)]
+    )
+    return model
+
+
+def _int32_widening_predict(hls4ml, np, model, outdir, project, features):
+    batch = 65536 // (256 * features)
+    cfg = hls4ml.utils.config_from_keras_model(
+        model, granularity='name', default_precision='ap_fixed<16,6>', backend='aie'
+    )
+    cfg['LayerName']['dense0']['Precision'] = {
+        'result': 'ap_fixed<32,16>',
+        'weight': 'ap_fixed<16,6>',
+        'bias': 'ap_fixed<16,6>',
+    }
+    cfg['LayerName']['act']['Precision'] = {'result': 'ap_fixed<32,16>'}
+    aie_model = hls4ml.converters.convert_from_keras_model(
+        model,
+        hls_config=cfg,
+        output_dir=str(outdir),
+        backend='aie',
+        project_name=project,
+        batch_size=batch,
+        iterations=256,
+        **_PART_KW,
+    )
+    aie_model.compile()
+    X = np.arange(-32768, 32768, dtype=np.int16).reshape(256, batch, features)
+    y = aie_model.predict(X, simulator='x86', quantize_in=False, dequantize_out=False)
+    y = np.asarray(y).reshape(-1).astype(np.int64)
+    assert y.size == 65536
+    return y
+
+
+def _int32_linear_check(np, hls4ml, keras, outdir, project, features, sweep):
+    scale, mult = _INT32_SWEEPS[sweep]
+    codes = np.arange(-32768, 32768, dtype=np.int64)
+    x = codes * mult
+    model = _int32_widening_model(np, keras, 'linear', features, scale)
+    y = _int32_widening_predict(hls4ml, np, model, outdir, project, features)
+
+    n = int(np.count_nonzero(y != x))
+    print(f'I32 F{features} {sweep} linear: mismatches={n}/65536')
+    other = codes * (1 if sweep == 'coarse' else 64)
+    m = int(np.count_nonzero(y != other))
+    print(f'I32 F{features} {sweep} linear negctl: mismatches={m}/65536')
+    assert n == 0
+    assert m > 0
+
+
+def _int32_tanh_check(np, hls4ml, keras, outdir, project, features, sweep):
+    scale, mult = _INT32_SWEEPS[sweep]
+    codes = np.arange(-32768, 32768, dtype=np.int64)
+    x = codes * mult
+    fx = np.load(FIXTURES / 'tanh_int32_frac16_horner_d7.npz')
+    golden = fx[f'golden_{sweep}'].astype(np.int64)
+    raw = fx[f'raw_{sweep}'].astype(np.int64)
+
+    model = _int32_widening_model(np, keras, 'tanh', features, scale)
+    y = _int32_widening_predict(hls4ml, np, model, outdir, project, features)
+
+    d = y - golden
+    n_mismatch = int(np.count_nonzero(d))
+    max_delta = int(np.max(np.abs(d)))
+    print(f'I32 F{features} {sweep} tanh: n_mismatch={n_mismatch} max_delta={max_delta}')
+    hist = {}
+    for v in d[d != 0].tolist():
+        hist[int(v)] = hist.get(int(v), 0) + 1
+    print(f'I32 F{features} {sweep} tanh hist: {dict(sorted(hist.items()))}')
+    print(f'I32 F{features} {sweep} tanh negctl: max|y-raw|={int(np.max(np.abs(y - raw)))}')
+    print(
+        f'I32 F{features} {sweep} tanh fp64: '
+        f'max|y/65536 - tanh(x/65536)|={float(np.max(np.abs(y / 65536.0 - np.tanh(x / 65536.0))))}'
+    )
+
+    assert _within_one_code(y, golden)
+    assert not _within_one_code(y, raw)
+
+
+@pytest.mark.aie_ir
+@pytest.mark.requires_vitis
+@pytest.mark.parametrize('sweep', ['coarse', 'fine'])
+def test_aie_x86_int32_linear_control(tmp_path: Path, sweep):
+    """Int32 widening chain with a linear activation returns the Dense0 output exactly (the sweep's input)."""
+    _require_vitis()
+    np, hls4ml, keras = _imports()
+    name = f'proj_i32_linear_{sweep}'
+    _int32_linear_check(np, hls4ml, keras, tmp_path / name, name, 16, sweep)
+
+
+@pytest.mark.aie_ir
+@pytest.mark.requires_vitis
+@pytest.mark.parametrize('sweep', ['coarse', 'fine'])
+def test_aie_x86_int32_tanh_vs_fixture(tmp_path: Path, sweep):
+    """Int32 tanh at 16 lanes, judged against the committed int32 fixture (within 1 code at frac 16)."""
+    _require_vitis()
+    np, hls4ml, keras = _imports()
+    name = f'proj_i32_tanh_{sweep}'
+    _int32_tanh_check(np, hls4ml, keras, tmp_path / name, name, 16, sweep)
+
+
+@pytest.mark.aie_ir
+@pytest.mark.requires_vitis
+def test_aie_x86_int32_tanh_vs_fixture_f32(tmp_path: Path):
+    """Int32 tanh with 32 features (two 16-lane vectors per row), coarse sweep, judged against the fixture."""
+    _require_vitis()
+    np, hls4ml, keras = _imports()
+    _int32_tanh_check(np, hls4ml, keras, tmp_path / 'proj_i32_tanh_f32', 'proj_i32_tanh_f32', 32, 'coarse')

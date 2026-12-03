@@ -294,7 +294,9 @@ def _identity_sandwich(np, keras, act, features=16):
     return model
 
 
-def _identity_sandwich_predict(hls4ml, np, model, outdir, project, features=16, *, part=None, weight=None):
+def _identity_sandwich_predict(
+    hls4ml, np, model, outdir, project, features=16, *, part=None, weight=None, simulator='x86'
+):
     batch = 65536 // (256 * features)
     cfg = hls4ml.utils.config_from_keras_model(
         model, granularity='name', default_precision='ap_fixed<16,6>', backend='aie'
@@ -320,9 +322,13 @@ def _identity_sandwich_predict(hls4ml, np, model, outdir, project, features=16, 
         iterations=256,
         **_part_kw(part),
     )
-    aie_model.compile()
     X = np.arange(-32768, 32768, dtype=np.int16).reshape(256, batch, features)
-    y = aie_model.predict(X, simulator='x86', quantize_in=False, dequantize_out=False)
+    if simulator == 'aie':
+        aie_model.build(make_target='all')
+        y = aie_model.predict(X, simulator='aie', quantize_in=False, dequantize_out=False, aie_profile=False)
+    else:
+        aie_model.compile()
+        y = aie_model.predict(X, simulator='x86', quantize_in=False, dequantize_out=False)
     y = np.asarray(y).reshape(-1).astype(np.int64)
     assert y.size == 65536
     return y
@@ -338,14 +344,18 @@ def _identity_linear_check(np, hls4ml, keras, outdir, project, features, *, part
     assert n == 0
 
 
-def _identity_tanh_check(np, hls4ml, keras, outdir, project, features, *, part=None, weight=None, label=''):
+def _identity_tanh_check(
+    np, hls4ml, keras, outdir, project, features, *, part=None, weight=None, label='', simulator='x86'
+):
     codes = np.arange(-32768, 32768, dtype=np.int64)
     fx = np.load(FIXTURES / 'tanh_int16_frac10_horner_d7.npz')
     golden = fx['golden'].astype(np.int64)
     raw = fx['raw'].astype(np.int64)
 
     model = _identity_sandwich(np, keras, 'tanh', features)
-    y = _identity_sandwich_predict(hls4ml, np, model, outdir, project, features, part=part, weight=weight)
+    y = _identity_sandwich_predict(
+        hls4ml, np, model, outdir, project, features, part=part, weight=weight, simulator=simulator
+    )
 
     d = y - golden
     n_mismatch = int(np.count_nonzero(d))
@@ -423,7 +433,9 @@ def _int32_widening_model(np, keras, act, features, scale):
     return model
 
 
-def _int32_widening_predict(hls4ml, np, model, outdir, project, features, *, part=None, weight='ap_fixed<16,6>'):
+def _int32_widening_predict(
+    hls4ml, np, model, outdir, project, features, *, part=None, weight='ap_fixed<16,6>', simulator='x86'
+):
     batch = 65536 // (256 * features)
     cfg = hls4ml.utils.config_from_keras_model(
         model, granularity='name', default_precision='ap_fixed<16,6>', backend='aie'
@@ -444,9 +456,13 @@ def _int32_widening_predict(hls4ml, np, model, outdir, project, features, *, par
         iterations=256,
         **_part_kw(part),
     )
-    aie_model.compile()
     X = np.arange(-32768, 32768, dtype=np.int16).reshape(256, batch, features)
-    y = aie_model.predict(X, simulator='x86', quantize_in=False, dequantize_out=False)
+    if simulator == 'aie':
+        aie_model.build(make_target='all')
+        y = aie_model.predict(X, simulator='aie', quantize_in=False, dequantize_out=False, aie_profile=False)
+    else:
+        aie_model.compile()
+        y = aie_model.predict(X, simulator='x86', quantize_in=False, dequantize_out=False)
     y = np.asarray(y).reshape(-1).astype(np.int64)
     assert y.size == 65536
     return y
@@ -471,7 +487,18 @@ def _int32_linear_check(
 
 
 def _int32_tanh_check(
-    np, hls4ml, keras, outdir, project, features, sweep, *, part=None, weight='ap_fixed<16,6>', label=''
+    np,
+    hls4ml,
+    keras,
+    outdir,
+    project,
+    features,
+    sweep,
+    *,
+    part=None,
+    weight='ap_fixed<16,6>',
+    label='',
+    simulator='x86',
 ):
     scale, mult = _INT32_SWEEPS[sweep]
     codes = np.arange(-32768, 32768, dtype=np.int64)
@@ -481,7 +508,9 @@ def _int32_tanh_check(
     raw = fx[f'raw_{sweep}'].astype(np.int64)
 
     model = _int32_widening_model(np, keras, 'tanh', features, scale)
-    y = _int32_widening_predict(hls4ml, np, model, outdir, project, features, part=part, weight=weight)
+    y = _int32_widening_predict(
+        hls4ml, np, model, outdir, project, features, part=part, weight=weight, simulator=simulator
+    )
 
     d = y - golden
     n_mismatch = int(np.count_nonzero(d))
@@ -589,4 +618,78 @@ def test_aie1_x86_int32_tanh_vs_fixture_f8(tmp_path: Path):
     np, hls4ml, keras = _imports()
     _int32_tanh_check(
         np, hls4ml, keras, tmp_path / 'proj_aie1_i32_tanh_f8', 'proj_aie1_i32_tanh_f8', 8, 'coarse', **_AIE1_KW
+    )
+
+
+@pytest.mark.aie_ir
+@pytest.mark.requires_vitis
+def test_aie_aiesim_identity_tanh_vs_fixture_f32(tmp_path: Path):
+    """gen2 (xcve2802) int16 tanh at 32 lanes, judged against the fixture on the AIE simulator."""
+    _require_vitis()
+    np, hls4ml, keras = _imports()
+    _identity_tanh_check(
+        np,
+        hls4ml,
+        keras,
+        tmp_path / 'proj_sim_id_tanh_f32',
+        'proj_sim_id_tanh_f32',
+        32,
+        label='AIESIM ',
+        simulator='aie',
+    )
+
+
+@pytest.mark.aie_ir
+@pytest.mark.requires_vitis
+def test_aie_aiesim_int32_tanh_vs_fixture(tmp_path: Path):
+    """gen2 (xcve2802) int32 tanh at 16 lanes, coarse sweep, judged against the fixture on the AIE simulator."""
+    _require_vitis()
+    np, hls4ml, keras = _imports()
+    _int32_tanh_check(
+        np,
+        hls4ml,
+        keras,
+        tmp_path / 'proj_sim_i32_tanh_coarse',
+        'proj_sim_i32_tanh_coarse',
+        16,
+        'coarse',
+        label='AIESIM ',
+        simulator='aie',
+    )
+
+
+@pytest.mark.aie_ir
+@pytest.mark.requires_vitis
+def test_aie1_aiesim_identity_tanh_vs_fixture(tmp_path: Path):
+    """gen1 (xcvc1902) int16 tanh at 16 lanes, judged against the fixture on the AIE simulator."""
+    _require_vitis()
+    np, hls4ml, keras = _imports()
+    _identity_tanh_check(
+        np,
+        hls4ml,
+        keras,
+        tmp_path / 'proj_aie1_sim_id_tanh_f16',
+        'proj_aie1_sim_id_tanh_f16',
+        16,
+        **{**_AIE1_KW, 'label': 'AIE1 AIESIM '},
+        simulator='aie',
+    )
+
+
+@pytest.mark.aie_ir
+@pytest.mark.requires_vitis
+def test_aie1_aiesim_int32_tanh_vs_fixture_f8(tmp_path: Path):
+    """gen1 (xcvc1902) int32 tanh at 8 lanes, coarse sweep, judged against the fixture on the AIE simulator."""
+    _require_vitis()
+    np, hls4ml, keras = _imports()
+    _int32_tanh_check(
+        np,
+        hls4ml,
+        keras,
+        tmp_path / 'proj_aie1_sim_i32_tanh_f8',
+        'proj_aie1_sim_i32_tanh_f8',
+        8,
+        'coarse',
+        **{**_AIE1_KW, 'label': 'AIE1 AIESIM '},
+        simulator='aie',
     )

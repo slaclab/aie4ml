@@ -72,6 +72,11 @@ class FamilyResolver(ABC):
         their blocks; () leaves it to resolution. Legality is resolution's call."""
         return ()
 
+    def runs_unfused(self, _node: Any) -> bool:
+        """Whether a variant of this family runs `node` as a kernel of its own; False leaves the node to run fused into
+        its producer, or to be refused where its producer does not fuse it."""
+        return True
+
     def fallback_kernels(self, _node: Any, _device: Any) -> Tuple[Dict[str, Any], ...]:
         """Directives resolving the node with a kernel its resolution prefers not to, which takes fewer tiles: a
         design search falls back on it where the preferred kernel's design does not fit the budget, or, optimizing

@@ -308,10 +308,11 @@ def _trades(ctx, mode: str) -> bool:
 
 
 def _refuse_unfused(ctx) -> None:
-    """An op no family implements (an activation its producer does not fuse) runs nowhere: refused by name."""
+    """An op no family runs on its own (an activation its producer does not fuse) runs nowhere: refused by name."""
     registry = get_family_resolver_registry()
     for node in ctx.ir.logical:
-        if node.is_folded_view or registry.find(node.op_type) is not None:
+        family = registry.find(node.op_type)
+        if node.is_folded_view or (family is not None and family.runs_unfused(node)):
             continue
         producer = node.inputs[0].producer if node.inputs else None
         source = f'{producer.name} ({producer.op_type})' if producer is not None else 'the graph input'

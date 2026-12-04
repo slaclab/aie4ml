@@ -2,6 +2,7 @@
 
 import os
 import random
+import re
 from pathlib import Path
 
 import numpy as np
@@ -203,13 +204,8 @@ def test_resolve_rejects_negative_shift_gelu(tmp_path: Path):
 
 @pytest.mark.aie_ir
 def test_resolve_rejects_degree_over_cap(tmp_path: Path):
-    """An explicit horner_degree directive beyond the measured accuracy cap must be
-    refused at resolve time. The hls4ml frontend does not currently wire a 'horner_degree'
-    LayerName config key through to the family's directives (a separate, pre-existing gap, not
-    this task's to fix) -- so this re-resolves the REAL node/device/input_contracts a normal
-    conversion already produced, the same pattern tests/ops/test_conv2d_pool.py uses to probe
-    one variant's resolve() directly.
-    """
+    """An explicit horner_degree beyond the measured accuracy cap is refused by the family's
+    validate_config (resolve-level)."""
     from aie4ml.ir import get_backend_context
     from aie4ml.op_impls import get_family_resolver_registry
 
@@ -283,12 +279,13 @@ def test_unfused_relu_keeps_the_fused_only_refusal(tmp_path: Path):
         )
 
 
-def _identity_sandwich(np, keras, act, features=16):
+def _identity_sandwich(np, keras, act, features=16, *, act_layer=None):
+    layer = keras.layers.Activation(act, name='act') if act_layer is None else act_layer
     model = keras.Sequential(
         [
             keras.layers.Input(shape=(features,)),
             keras.layers.Dense(features, name='dense0'),
-            keras.layers.Activation(act, name='act'),
+            layer,
             keras.layers.Dense(features, name='dense1'),
         ]
     )
@@ -299,23 +296,37 @@ def _identity_sandwich(np, keras, act, features=16):
 
 
 def _identity_sandwich_predict(
-    hls4ml, np, model, outdir, project, features=16, *, part=None, weight=None, simulator='x86'
+    hls4ml,
+    np,
+    model,
+    outdir,
+    project,
+    features=16,
+    *,
+    part=None,
+    weight=None,
+    simulator='x86',
+    act_result='ap_fixed<16,6>',
+    act_cfg=None,
 ):
     batch = 65536 // (256 * features)
     cfg = hls4ml.utils.config_from_keras_model(
         model, granularity='name', default_precision='ap_fixed<16,6>', backend='aie'
     )
+    results = {'dense0': 'ap_fixed<16,6>', 'act': act_result, 'dense1': act_result}
     if weight is None:
         for name in ['dense0', 'act', 'dense1']:
-            cfg['LayerName'][name]['Precision'] = {'result': 'ap_fixed<16,6>'}
+            cfg['LayerName'][name]['Precision'] = {'result': results[name]}
     else:
         for name in ['dense0', 'dense1']:
             cfg['LayerName'][name]['Precision'] = {
-                'result': 'ap_fixed<16,6>',
+                'result': results[name],
                 'weight': weight,
                 'bias': 'ap_fixed<16,6>',
             }
-        cfg['LayerName']['act']['Precision'] = {'result': 'ap_fixed<16,6>'}
+        cfg['LayerName']['act']['Precision'] = {'result': results['act']}
+    if act_cfg is not None:
+        cfg['LayerName']['act'].update(act_cfg)
     aie_model = hls4ml.converters.convert_from_keras_model(
         model,
         hls_config=cfg,
@@ -422,12 +433,13 @@ def test_aie_x86_identity_tanh_vs_fixture_f32(tmp_path: Path):
 _INT32_SWEEPS = {'coarse': (1.0, 64), 'fine': (1.0 / 64, 1)}
 
 
-def _int32_widening_model(np, keras, act, features, scale):
+def _int32_widening_model(np, keras, act, features, scale, *, act_layer=None):
+    layer = keras.layers.Activation(act, name='act') if act_layer is None else act_layer
     model = keras.Sequential(
         [
             keras.layers.Input(shape=(features,)),
             keras.layers.Dense(features, name='dense0'),
-            keras.layers.Activation(act, name='act'),
+            layer,
         ]
     )
     model.compile(optimizer='adam', loss='mse')
@@ -438,7 +450,18 @@ def _int32_widening_model(np, keras, act, features, scale):
 
 
 def _int32_widening_predict(
-    hls4ml, np, model, outdir, project, features, *, part=None, weight='ap_fixed<16,6>', simulator='x86'
+    hls4ml,
+    np,
+    model,
+    outdir,
+    project,
+    features,
+    *,
+    part=None,
+    weight='ap_fixed<16,6>',
+    simulator='x86',
+    act_result='ap_fixed<32,16>',
+    act_cfg=None,
 ):
     batch = 65536 // (256 * features)
     cfg = hls4ml.utils.config_from_keras_model(
@@ -449,7 +472,9 @@ def _int32_widening_predict(
         'weight': weight,
         'bias': 'ap_fixed<16,6>',
     }
-    cfg['LayerName']['act']['Precision'] = {'result': 'ap_fixed<32,16>'}
+    cfg['LayerName']['act']['Precision'] = {'result': act_result}
+    if act_cfg is not None:
+        cfg['LayerName']['act'].update(act_cfg)
     aie_model = hls4ml.converters.convert_from_keras_model(
         model,
         hls_config=cfg,
@@ -697,3 +722,218 @@ def test_aie1_aiesim_int32_tanh_vs_fixture_f8(tmp_path: Path):
         **{**_AIE1_KW, 'label': 'AIE1 AIESIM '},
         simulator='aie',
     )
+
+
+# ELU (activation family): helpers and tests
+
+
+def _params(outdir):
+    """ACT_* and VEC_SIZE values from the one parameters.h under outdir that holds the activation family."""
+    hits = [p for p in Path(outdir).rglob('parameters.h') if 'ACT_' in p.read_text()]
+    assert len(hits) == 1, hits
+    return dict(re.findall(r'(ACT_[A-Z_]+|VEC_SIZE)\s*=\s*([-\w]+)', hits[0].read_text()))
+
+
+def _write_elu_sandwich(hls4ml, model, outdir, project, *, act_result='ap_fixed<16,7>', act_cfg=None):
+    """Convert the identity sandwich at the default part (no compile). The caller calls write()."""
+    cfg = hls4ml.utils.config_from_keras_model(
+        model, granularity='name', default_precision='ap_fixed<16,6>', backend='aie'
+    )
+    results = {'dense0': 'ap_fixed<16,6>', 'act': act_result, 'dense1': act_result}
+    for name, result in results.items():
+        cfg['LayerName'][name]['Precision'] = {'result': result}
+    if act_cfg is not None:
+        cfg['LayerName']['act'].update(act_cfg)
+    return hls4ml.converters.convert_from_keras_model(
+        model,
+        hls_config=cfg,
+        output_dir=str(outdir),
+        backend='aie',
+        project_name=project,
+        batch_size=16,
+        iterations=256,
+        **_part_kw(None),
+    )
+
+
+@pytest.mark.aie_ir
+@pytest.mark.parametrize('form', ['ELU', 'Activation'])
+def test_elu_lowers_to_the_activation_family(tmp_path: Path, form):
+    """Keras ELU() and Activation('elu') both lower to the activation family at alpha 1: degree 7, out_q 9."""
+    np, hls4ml, keras = _imports()
+    act_layer = keras.layers.ELU(name='act') if form == 'ELU' else keras.layers.Activation('elu', name='act')
+    model = _identity_sandwich(np, keras, 'elu', act_layer=act_layer)
+    outdir = tmp_path / f'proj_elu_{form.lower()}'
+    aie_model = _write_elu_sandwich(hls4ml, model, outdir, f'proj_elu_{form.lower()}')
+    aie_model.write()
+    p = _params(outdir)
+    assert p['ACT_FN'] == '5'
+    assert p['ACT_DEGREE'] == '7'
+    assert p['ACT_OUT_Q'] == '9'
+    assert p['ACT_SHIFT'] == '0'
+
+
+@pytest.mark.aie_ir
+def test_elu_alpha_other_than_one_is_refused(tmp_path: Path):
+    """ELU with alpha other than 1 is refused at conversion, by name."""
+    np, hls4ml, keras = _imports()
+    model = _identity_sandwich(np, keras, 'elu', act_layer=keras.layers.ELU(alpha=0.5, name='act'))
+    with pytest.raises(NotImplementedError, match=r'act: elu with alpha=0\.5 is not supported'):
+        _write_elu_sandwich(hls4ml, model, tmp_path / 'proj_elu_alpha', 'proj_elu_alpha')
+
+
+@pytest.mark.aie_ir
+def test_horner_degree_directive_sets_act_degree(tmp_path: Path):
+    """A per-layer horner_degree directive reaches the family: ACT_DEGREE follows it, out_q stays 9."""
+    np, hls4ml, keras = _imports()
+    model = _identity_sandwich(np, keras, 'elu', act_layer=keras.layers.ELU(name='act'))
+    outdir = tmp_path / 'proj_elu_d5'
+    aie_model = _write_elu_sandwich(hls4ml, model, outdir, 'proj_elu_d5', act_cfg={'horner_degree': 5})
+    aie_model.write()
+    p = _params(outdir)
+    assert p['ACT_DEGREE'] == '5'
+    assert p['ACT_OUT_Q'] == '9'
+
+
+@pytest.mark.aie_ir
+def test_horner_degree_over_cap_from_config_is_refused(tmp_path: Path):
+    """A horner_degree from the config beyond the measured cap is refused at conversion."""
+    np, hls4ml, keras = _imports()
+    model = _identity_sandwich(np, keras, 'tanh')
+    with pytest.raises(ConfigRefused, match='horner degree 10 exceeds the measured cap 9'):
+        _write_elu_sandwich(
+            hls4ml,
+            model,
+            tmp_path / 'proj_deg_cap',
+            'proj_deg_cap',
+            act_result='ap_fixed<16,6>',
+            act_cfg={'horner_degree': 10},
+        )
+
+
+@pytest.mark.aie_ir
+def test_horner_degree_must_be_positive(tmp_path: Path):
+    """horner_degree 0 is refused by the directive check, before any lowering."""
+    np, hls4ml, keras = _imports()
+    model = _identity_sandwich(np, keras, 'tanh')
+    with pytest.raises(ValueError, match='horner_degree must be a positive integer'):
+        _write_elu_sandwich(
+            hls4ml,
+            model,
+            tmp_path / 'proj_deg_zero',
+            'proj_deg_zero',
+            act_result='ap_fixed<16,6>',
+            act_cfg={'horner_degree': 0},
+        )
+
+
+def _identity_elu_check(
+    np, hls4ml, keras, outdir, project, features, golden_d, other_d, *, part=None, weight=None, label='', act_cfg=None
+):
+    fx = np.load(FIXTURES / 'elu_int16_frac10_horner.npz')
+    golden = fx[f'golden_d{golden_d}'].astype(np.int64)
+    other = fx[f'golden_d{other_d}'].astype(np.int64)
+    model = _identity_sandwich(np, keras, 'elu', features, act_layer=keras.layers.ELU(name='act'))
+    y = _identity_sandwich_predict(
+        hls4ml,
+        np,
+        model,
+        outdir,
+        project,
+        features,
+        part=part,
+        weight=weight,
+        act_result='ap_fixed<16,7>',
+        act_cfg=act_cfg,
+    )
+    d = y - golden
+    print(
+        f'{label}F{features} elu d{golden_d}: n_mismatch={int(np.count_nonzero(d))} max_delta={int(np.max(np.abs(d)))}'
+    )
+    print(f'{label}F{features} negctl d{other_d}: differ={int(np.count_nonzero(y != other))}')
+    assert _exact(y, golden)
+    assert not _exact(y, other)
+
+
+def _int32_elu_check(np, hls4ml, keras, outdir, project, features, *, part=None, weight='ap_fixed<16,6>', label=''):
+    scale, _ = _INT32_SWEEPS['coarse']
+    fx = np.load(FIXTURES / 'elu_int32_frac16_horner.npz')
+    golden = fx['golden_d7'].astype(np.int64)
+    other = fx['golden_d5'].astype(np.int64)
+    model = _int32_widening_model(np, keras, 'elu', features, scale, act_layer=keras.layers.ELU(name='act'))
+    y = _int32_widening_predict(
+        hls4ml,
+        np,
+        model,
+        outdir,
+        project,
+        features,
+        part=part,
+        weight=weight,
+        act_result='ap_fixed<32,17>',
+    )
+    d = y - golden
+    print(
+        f'{label}I32 F{features} coarse elu d7: n_mismatch={int(np.count_nonzero(d))} '
+        f'max_delta={int(np.max(np.abs(d)))}'
+    )
+    print(f'{label}I32 F{features} coarse negctl d5: differ={int(np.count_nonzero(y != other))}')
+    assert _exact(y, golden)
+    assert not _exact(y, other)
+
+
+@pytest.mark.aie_ir
+@pytest.mark.requires_vitis
+def test_aie_x86_identity_elu_vs_fixture(tmp_path: Path):
+    """gen2 (xcve2802) int16 ELU at 32 features, Horner degree 7, exact against the elu fixture."""
+    _require_vitis()
+    np, hls4ml, keras = _imports()
+    _identity_elu_check(np, hls4ml, keras, tmp_path / 'proj_id_elu_f32', 'proj_id_elu_f32', 32, 7, 5)
+
+
+@pytest.mark.aie_ir
+@pytest.mark.requires_vitis
+def test_aie_x86_identity_elu_d5_vs_fixture(tmp_path: Path):
+    """gen2 (xcve2802) int16 ELU at 32 features, Horner degree 5 from the directive, exact vs golden_d5."""
+    _require_vitis()
+    np, hls4ml, keras = _imports()
+    _identity_elu_check(
+        np,
+        hls4ml,
+        keras,
+        tmp_path / 'proj_id_elu_d5_f32',
+        'proj_id_elu_d5_f32',
+        32,
+        5,
+        7,
+        act_cfg={'horner_degree': 5},
+    )
+
+
+@pytest.mark.aie_ir
+@pytest.mark.requires_vitis
+def test_aie1_x86_identity_elu_vs_fixture(tmp_path: Path):
+    """gen1 (xcvc1902) int16 ELU at 16 features, Horner degree 7, exact against the elu fixture."""
+    _require_vitis()
+    np, hls4ml, keras = _imports()
+    _identity_elu_check(
+        np, hls4ml, keras, tmp_path / 'proj_aie1_id_elu_f16', 'proj_aie1_id_elu_f16', 16, 7, 5, **_AIE1_KW
+    )
+
+
+@pytest.mark.aie_ir
+@pytest.mark.requires_vitis
+def test_aie_x86_int32_elu_vs_fixture(tmp_path: Path):
+    """gen2 (xcve2802) int32 ELU at 16 features, frac 16 coarse sweep, Horner degree 7, exact vs the fixture."""
+    _require_vitis()
+    np, hls4ml, keras = _imports()
+    _int32_elu_check(np, hls4ml, keras, tmp_path / 'proj_i32_elu_f16', 'proj_i32_elu_f16', 16)
+
+
+@pytest.mark.aie_ir
+@pytest.mark.requires_vitis
+def test_aie1_x86_int32_elu_vs_fixture_f8(tmp_path: Path):
+    """gen1 (xcvc1902) int32 ELU at 8 features, frac 16 coarse sweep, Horner degree 7, exact vs the fixture."""
+    _require_vitis()
+    np, hls4ml, keras = _imports()
+    _int32_elu_check(np, hls4ml, keras, tmp_path / 'proj_aie1_i32_elu_f8', 'proj_aie1_i32_elu_f8', 8, **_AIE1_KW)

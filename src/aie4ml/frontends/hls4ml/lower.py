@@ -30,6 +30,11 @@ from .utils import (
 )
 
 
+def _is_elu(layer) -> bool:
+    """Keras ELU() and Activation('elu') reach hls4ml as a ParametrizedActivation named elu."""
+    return layer.class_name == 'ParametrizedActivation' and str(layer.get_attr('activation', '')).lower() == 'elu'
+
+
 class LowerToAieIr(ModelOptimizerPass):
     """Build the shared IR graph from the frontend model."""
 
@@ -214,7 +219,7 @@ class LowerToAieIr(ModelOptimizerPass):
             if epsilon is not None:
                 meta['epsilon'] = float(epsilon)
 
-        if layer.class_name == 'Activation':
+        if layer.class_name == 'Activation' or _is_elu(layer):
             meta['input_roles'] = ['lhs']
             act = (layer.get_attr('activation', '') or '').lower()
             if act:
@@ -281,6 +286,14 @@ class LowerToAieIr(ModelOptimizerPass):
             return 'transpose'
         if layer.class_name == 'LayerNormalization':
             return 'layer_norm'
+        if _is_elu(layer):
+            alpha = float(layer.get_attr('activ_param', 1.0))
+            if alpha != 1.0:
+                raise NotImplementedError(
+                    f'{layer.name}: elu with alpha={alpha:g} is not supported; '
+                    'the activation kernel computes elu with alpha 1 only.'
+                )
+            return 'activation'
         return layer.class_name.lower()
 
     def _normalize_transpose_perm(self, node: OpNode, output_shape) -> None:

@@ -6,9 +6,10 @@ import numpy as np
 
 from ..aie_types import QuantIntent
 from ..ir import get_backend_context
-from ..ir.attributes import FusedActivation, FusedPool, FusedResidual, OutputView
+from ..ir.attributes import HORNER_FUSABLE, FusedActivation, FusedPool, FusedResidual, OutputView
 from ..ir.graph import VIEW_REGROUP_ROWS, OpNode, input_tensor_for_role
 from ..op_impls.family_registry import fuses, get_family_resolver_registry
+from ..op_impls.utils.precision import resolve_exact_storage_dtype
 from .base import AIEPass
 
 
@@ -59,12 +60,34 @@ class FuseOps(AIEPass):
             graph.remove_node(node, mode='contract')
             return True
         producer = node.inputs[0].producer
-        if activation != 'relu' or producer is None or len(producer.outputs) != 1 or not fuses(producer, 'relu'):
+        if producer is None or len(producer.outputs) != 1 or 'fused_activation' in producer.attributes:
+            return False
+        if activation != 'relu':
+            return self._fuse_horner(graph, node, producer, activation)
+        if not fuses(producer, 'relu'):
             return False
         pool = producer.attributes.get('fused_pool')
         if pool is not None and pool.kind != 'max':  # its ReLU runs before the pool: commutes with a max only
             return False
         producer.attributes['fused_activation'] = FusedActivation('relu')
+        graph.remove_node(node, mode='contract')
+        return True
+
+    def _fuse_horner(self, graph, node, producer, activation) -> bool:
+        """A table-free Horner activation runs in the epilogue of the Dense producing its input, reading the rows in the
+        precision the fusion removes; only where that precision is the Horner input storage on both sides."""
+        if activation not in HORNER_FUSABLE:  # softmax and the rest stay standalone
+            return False
+        if node.directives.get('fuse_activation') is False or not fuses(producer, 'activation'):
+            return False
+        if 'fused_pool' in producer.attributes or 'fused_residual' in producer.attributes:
+            return False
+        rows, out = node.inputs[0].precision, node.outputs[0].precision
+        if not _same_horner_storage(node.name, rows, out):
+            return False
+        producer.attributes['fused_activation'] = FusedActivation(
+            activation, input_precision=rows, horner_degree=node.directives.get('horner_degree')
+        )
         graph.remove_node(node, mode='contract')
         return True
 
@@ -194,6 +217,16 @@ def _fuse_residual(graph, add) -> bool:
         graph.replace_ops([producer, add], fused)
         return True
     return False
+
+
+def _same_horner_storage(name, rows, out) -> bool:
+    """Whether the rows and the output resolve to one Horner-capable storage format (int16 or int32)."""
+    try:
+        rows_fmt = resolve_exact_storage_dtype(rows, namespace='lhs', layer_name=name).format
+        out_fmt = resolve_exact_storage_dtype(out, namespace='lhs', layer_name=name).format
+    except Exception:
+        return False
+    return rows_fmt == out_fmt and rows_fmt in {'int16', 'int32'}
 
 
 def keeps_values(source, result) -> bool:

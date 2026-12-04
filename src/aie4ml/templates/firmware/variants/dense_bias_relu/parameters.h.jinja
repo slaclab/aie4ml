@@ -12,6 +12,13 @@ struct {{L.struct_name}} {
   static constexpr bool STREAM_OUT = {{ 'true' if P.stream_out else 'false' }};
   static constexpr bool USE_BIAS = {{ 'true' if P.flags.use_bias else 'false' }};
   static constexpr bool USE_RELU = {{ 'true' if P.flags.use_relu else 'false' }};
+  static constexpr bool USE_ACT = {{ 'true' if P.act else 'false' }};
+{% if P.act %}
+  // A Horner activation in the epilogue: the rows at ACT_FRAC_IN in, ACT_OUT_Q out, narrowed by ACT_SHIFT.
+  static constexpr int ACT_FN = {{P.act.fn}}, ACT_METHOD = {{P.act.method}}, ACT_DEGREE = {{P.act.degree}};
+  static constexpr int ACT_FRAC_IN = {{P.act.frac_in}}, ACT_OUT_Q = {{P.act.out_q}}, ACT_SHIFT = {{P.act.shift}};
+  using act_acc_t = {{P.act.accumulator_tag}};
+{% endif %}
   static constexpr bool TRANSPOSE_INPUT = {{ 'true' if P.flags.transpose_lhs else 'false' }};
   static constexpr int SHIFT = {{P.shift}};
   static constexpr int BANK_BYTES = {{P.bank_mem_bytes}};

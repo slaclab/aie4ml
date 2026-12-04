@@ -55,6 +55,22 @@ class DenseResidualConfig:
 
 
 @dataclass(frozen=True)
+class DenseActConfig:
+    """A Horner activation fused into the Dense epilogue (dense_activation.h): the rows, read at `frac_in` in
+    `rows_format`, evaluate `activation` (`fn`, `method`, `degree`), leave at `out_q`, and narrow by `shift`."""
+
+    activation: str
+    fn: int
+    method: int
+    degree: int
+    frac_in: int
+    out_q: int
+    shift: int
+    rows_format: str
+    accumulator_tag: Optional[str]
+
+
+@dataclass(frozen=True)
 class DenseConfig:
     precision: Dict[str, Any]
     parallelism: ParallelismConfig
@@ -69,6 +85,7 @@ class DenseConfig:
     lhs_inner_shards: Optional[Tuple[int, int]] = None  # the producer's shard-by-shard K order, adopted
     # row microtiles its kernel computes a step: 2 (dense_bias_relu.cpp), 1 (dense_vector.cpp) or 4 (dense_block4x2.cpp)
     row_blocks: int = 2
+    act: Optional[DenseActConfig] = None
 
 
 @dataclass(frozen=True)

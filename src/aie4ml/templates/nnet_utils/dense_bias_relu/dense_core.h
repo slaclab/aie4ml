@@ -8,6 +8,7 @@
 #pragma once
 #include <adf.h>
 #include <aie_api/aie.hpp>
+#include "dense_activation.h"
 
 using namespace adf;
 
@@ -20,6 +21,7 @@ struct dense_rows {
   __attribute__((always_inline)) aie::vector<rows_t, MMUL::size_C> rows(const MMUL& C) const {
     auto y = C.template to_vector<rows_t>(ConfigT::SHIFT);
     if constexpr (ConfigT::USE_RELU) y = aie::max(y, rows_t(0));
+    y = dense_activation<ConfigT>(y);
     return y;
   }
 

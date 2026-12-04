@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
+from dataclasses import dataclass
 from typing import ClassVar
 
 from ....errors import ConfigRefused
@@ -38,6 +39,42 @@ DEFAULT_DEGREE = 7
 #: activation_functions.hh: horner has no int8 path (static_assert-refused there; this
 #: variant refuses the same combination at resolution instead of letting a kernel fail to compile).
 HORNER_UNSUPPORTED_FORMATS = frozenset({'int8', 'uint8'})
+
+
+@dataclass(frozen=True)
+class HornerParams:
+    fn: int
+    method: int
+    degree: int
+    frac_in: int
+    out_q: int
+    shift: int
+
+
+def horner_params(activation: str, in_storage, out_storage, requested_degree) -> HornerParams:
+    """Degree, out_q and output shift of a Horner `activation` reading `in_storage` and writing `out_storage`."""
+    dtype_str, frac_in = in_storage.format, int(in_storage.frac)
+    cap = max_degree_for(activation, dtype_str, frac_in)
+    degree = int(requested_degree) if requested_degree is not None else min(DEFAULT_DEGREE, cap)
+    out_q = out_q_for(activation, dtype_str, frac_in, degree)
+    return HornerParams(ACT_FN_IDS[activation], METHOD_HORNER, degree, frac_in, out_q, out_q - int(out_storage.frac))
+
+
+def check_horner_params(name: str, activation: str, dtype_str: str, frac_in: int, degree: int, shift: int) -> None:
+    """Refuse a degree over the measured cap or a negative output shift (the standalone and the fused path alike)."""
+    cap = max_degree_for(activation, dtype_str, frac_in)
+    if degree > cap:
+        raise ConfigRefused(
+            f'{name}: horner degree {degree} exceeds the measured cap '
+            f'{cap} for {activation!r} at frac {frac_in} ({dtype_str}) -- use a lower '
+            'degree or the lut method'
+        )
+    if shift < 0:
+        raise ConfigRefused(
+            f"{name}: declared output frac exceeds this horner config's out_q by "
+            f'{-shift} bits -- would need a widen, not supported by this variant '
+            'yet (V1 limitation)'
+        )
 
 
 def _adopted_contract(node: OpNode, input_contracts, max_elements: int):
@@ -77,10 +114,11 @@ class ActivationHornerOpImplVariant(OpImplVariant):
     graph_name = 'activation_graph'
     param_template = 'activation'
     plevel = 10
-    supported_directives: ClassVar[frozenset] = frozenset({'parallelism', 'horner_degree'})
+    supported_directives: ClassVar[frozenset] = frozenset({'parallelism', 'horner_degree', 'fuse_activation'})
 
     def matches(self, node: OpNode, device, directives) -> bool:
-        if device.generation not in ('AIE', 'AIE-ML', 'AIE-MLV2'):
+        # the Act:: headers define AIE and AIE-ML only (__AIE_ARCH__ 10, 20)
+        if device.generation not in ('AIE', 'AIE-ML'):
             return False
         requested_method = directives.get('method')
         if requested_method is not None and str(requested_method).lower() != 'horner':
@@ -148,16 +186,11 @@ class ActivationHornerOpImplVariant(OpImplVariant):
 
         activation = str(node.metadata.get('activation', '')).lower()
 
-        dtype_str = precision['lhs'].format
-        frac_in = int(precision['lhs'].frac)
-        cap = max_degree_for(activation, dtype_str, frac_in)
-        requested_degree = directives.get('horner_degree')
-        degree = int(requested_degree) if requested_degree is not None else min(DEFAULT_DEGREE, cap)
-        out_q = out_q_for(activation, dtype_str, frac_in, degree)
-        shift = out_q - int(precision['output'].frac)
+        hp = horner_params(activation, precision['lhs'], precision['output'], directives.get('horner_degree'))
+        shift, out_q = hp.shift, hp.out_q
         accumulator_tag = infer_accumulator_tag(device, precision['lhs'], precision['lhs'])
 
-        flags = ActivationFlags(fn=ACT_FN_IDS[activation], method=METHOD_HORNER, degree=degree)
+        flags = ActivationFlags(fn=hp.fn, method=hp.method, degree=hp.degree)
 
         return ActivationConfig(
             precision=precision,
@@ -177,19 +210,7 @@ class ActivationHornerOpImplVariant(OpImplVariant):
         activation = str(node.metadata.get('activation', '')).lower()
         dtype_str = config.precision['lhs'].format
         frac_in = int(config.precision['lhs'].frac)
-        cap = max_degree_for(activation, dtype_str, frac_in)
-        if config.flags.degree > cap:
-            raise ConfigRefused(
-                f'{node.name}: horner degree {config.flags.degree} exceeds the measured cap '
-                f'{cap} for {activation!r} at frac {frac_in} ({dtype_str}) -- use a lower '
-                'degree or the lut method'
-            )
-        if config.shift < 0:
-            raise ConfigRefused(
-                f"{node.name}: declared output frac exceeds this horner config's out_q by "
-                f'{-config.shift} bits -- would need a widen, not supported by this variant '
-                'yet (V1 limitation)'
-            )
+        check_horner_params(node.name, activation, dtype_str, frac_in, config.flags.degree, config.shift)
 
         elements = int(math.prod(config.io_views[input_tensor_for_role(node, 'lhs').name].tile))
         if elements % int(config.vec_size):

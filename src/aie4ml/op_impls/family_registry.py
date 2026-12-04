@@ -17,6 +17,7 @@ FUSIONS = frozenset(
     {
         'bias',
         'relu',
+        'activation',
         'output_scale',
         'input_scale',
         'apply_alpha',
@@ -34,7 +35,7 @@ def fusions_of(node: Any) -> frozenset:
             fused.add(role)
     activation = node.attributes.get('fused_activation')
     if activation is not None:
-        fused.add(activation.activation)
+        fused.add(activation.capability)
     pool = node.attributes.get('fused_pool')
     if pool is not None:
         fused.add(f'{pool.kind}_pool')
@@ -111,7 +112,7 @@ class FamilyResolver(ABC):
 
     def _check_fused_activation(self, node: Any) -> None:
         fused = node.attributes.get('fused_activation')
-        if fused is not None and fused.activation not in self.supported_fusions:
+        if fused is not None and fused.capability not in self.supported_fusions:
             raise ValueError(f'{node.name}: {self.op_type} cannot fuse the activation {fused.activation!r}.')
 
     def resolve(

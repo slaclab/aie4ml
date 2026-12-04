@@ -5,6 +5,7 @@
 // microtile (a single sample), so no second row block of padding is computed or moved.
 
 #include "dense_vector.h"
+#include "dense_activation.h"
 using namespace adf;
 
 template<typename ConfigT>
@@ -160,8 +161,8 @@ static inline void dense_vector_tile(const typename ConfigT::data_t* pA, const t
         aie::store_v(pC1, aie::max(C00.template to_vector<result_t>(SHIFT), result_t(0))); pC1 += MMUL::size_C;
         aie::store_v(pC1, aie::max(C01.template to_vector<result_t>(SHIFT), result_t(0))); pC1 += MMUL::size_C;
       } else {
-        aie::store_v(pC1, C00.template to_vector<result_t>(SHIFT)); pC1 += MMUL::size_C;
-        aie::store_v(pC1, C01.template to_vector<result_t>(SHIFT)); pC1 += MMUL::size_C;
+        aie::store_v(pC1, dense_activation<ConfigT>(C00.template to_vector<result_t>(SHIFT))); pC1 += MMUL::size_C;
+        aie::store_v(pC1, dense_activation<ConfigT>(C01.template to_vector<result_t>(SHIFT))); pC1 += MMUL::size_C;
       }
     }
   }

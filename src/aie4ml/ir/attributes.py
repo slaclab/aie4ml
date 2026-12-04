@@ -4,7 +4,7 @@ Each is immutable and checks itself when made, so readers take its fields as the
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from .graph import VIEW_FLATTEN_2D, VIEW_REGROUP_ROWS, ExecutionView, ViewPart
 
@@ -12,15 +12,31 @@ POOL_KINDS = frozenset({'max', 'average', 'sum'})
 OUTPUT_VIEWS = frozenset({VIEW_FLATTEN_2D, VIEW_REGROUP_ROWS})
 
 
+#: The activations a node may fuse besides a ReLU: the table-free Horner ones its epilogue evaluates.
+HORNER_FUSABLE = frozenset({'tanh', 'sigmoid', 'gelu', 'elu'})
+
+
 @dataclass(frozen=True)
 class FusedActivation:
-    """The activation the node applies to its output; a ReLU is the one that fuses."""
+    """The activation the node applies to its output: a ReLU, or a Horner activation that reads its input in
+    `input_precision` (the precision of the tensor the fusion removed) at `horner_degree` (None: the default)."""
 
     activation: str
+    input_precision: Any = None
+    horner_degree: Optional[int] = None
 
     def __post_init__(self) -> None:
-        if self.activation != 'relu':
-            raise ValueError(f'only a ReLU fuses, not {self.activation!r}.')
+        if self.activation == 'relu':
+            return
+        if self.activation not in HORNER_FUSABLE:
+            raise ValueError(f'only a ReLU or one of {sorted(HORNER_FUSABLE)} fuses, not {self.activation!r}.')
+        if self.input_precision is None:
+            raise ValueError(f'a fused {self.activation} needs the precision it reads its input in.')
+
+    @property
+    def capability(self) -> str:
+        """The fusion a kernel declares to run it (`supported_fusions`)."""
+        return 'relu' if self.activation == 'relu' else 'activation'
 
 
 @dataclass(frozen=True)

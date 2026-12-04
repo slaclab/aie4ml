@@ -76,6 +76,7 @@ def test_aie_compile_x86_sim_tanh(tmp_path: Path):
     # Force precision explicitly for all layers (avoid auto-width-inference ValueError)
     for name in ['dense0', 'act_tanh', 'dense1']:
         cfg['LayerName'][name]['Precision'] = {'result': 'ap_fixed<16,6>'}
+    cfg['LayerName']['act_tanh']['fuse_activation'] = False
 
     # Convert to AIE
     outdir = tmp_path / 'proj_tanh_smoke'
@@ -189,6 +190,7 @@ def test_resolve_rejects_negative_shift_gelu(tmp_path: Path):
     )
     for name in ['dense0', 'act_gelu', 'dense1']:
         cfg['LayerName'][name]['Precision'] = {'result': 'ap_fixed<16,6>'}
+    cfg['LayerName']['act_gelu']['fuse_activation'] = False
 
     with pytest.raises(ConfigRefused, match='would need a widen'):
         hls4ml.converters.convert_from_keras_model(
@@ -225,6 +227,7 @@ def test_resolve_rejects_degree_over_cap(tmp_path: Path):
     )
     for name in ['dense0', 'act_tanh', 'dense1']:
         cfg['LayerName'][name]['Precision'] = {'result': 'ap_fixed<16,6>'}
+    cfg['LayerName']['act_tanh']['fuse_activation'] = False
 
     aie_model = hls4ml.converters.convert_from_keras_model(
         model,
@@ -266,6 +269,7 @@ def test_unfused_relu_keeps_the_fused_only_refusal(tmp_path: Path):
     )
     for name in ['dense0', 'act_tanh', 'act_relu', 'dense1']:
         cfg['LayerName'][name]['Precision'] = {'result': 'ap_fixed<16,6>'}
+    cfg['LayerName']['act_tanh']['fuse_activation'] = False
 
     with pytest.raises(NotImplementedError, match=r'act_relu_aie: no kernel runs a relu on its own'):
         hls4ml.converters.convert_from_keras_model(
@@ -308,6 +312,7 @@ def _identity_sandwich_predict(
     simulator='x86',
     act_result='ap_fixed<16,6>',
     act_cfg=None,
+    fused=False,
 ):
     batch = 65536 // (256 * features)
     cfg = hls4ml.utils.config_from_keras_model(
@@ -327,6 +332,8 @@ def _identity_sandwich_predict(
         cfg['LayerName']['act']['Precision'] = {'result': results['act']}
     if act_cfg is not None:
         cfg['LayerName']['act'].update(act_cfg)
+    if not fused:
+        cfg['LayerName']['act']['fuse_activation'] = False
     aie_model = hls4ml.converters.convert_from_keras_model(
         model,
         hls_config=cfg,
@@ -349,10 +356,12 @@ def _identity_sandwich_predict(
     return y
 
 
-def _identity_linear_check(np, hls4ml, keras, outdir, project, features, *, part=None, weight=None, label=''):
+def _identity_linear_check(
+    np, hls4ml, keras, outdir, project, features, *, part=None, weight=None, label='', fused=False
+):
     codes = np.arange(-32768, 32768, dtype=np.int64)
     model = _identity_sandwich(np, keras, 'linear', features)
-    y = _identity_sandwich_predict(hls4ml, np, model, outdir, project, features, part=part, weight=weight)
+    y = _identity_sandwich_predict(hls4ml, np, model, outdir, project, features, part=part, weight=weight, fused=fused)
 
     n = int(np.count_nonzero(y != codes))
     print(f'{label}F{features} linear: mismatches={n}/65536')
@@ -360,7 +369,18 @@ def _identity_linear_check(np, hls4ml, keras, outdir, project, features, *, part
 
 
 def _identity_tanh_check(
-    np, hls4ml, keras, outdir, project, features, *, part=None, weight=None, label='', simulator='x86'
+    np,
+    hls4ml,
+    keras,
+    outdir,
+    project,
+    features,
+    *,
+    part=None,
+    weight=None,
+    label='',
+    simulator='x86',
+    fused=False,
 ):
     codes = np.arange(-32768, 32768, dtype=np.int64)
     fx = np.load(FIXTURES / 'tanh_int16_frac10_horner_d7.npz')
@@ -369,7 +389,7 @@ def _identity_tanh_check(
 
     model = _identity_sandwich(np, keras, 'tanh', features)
     y = _identity_sandwich_predict(
-        hls4ml, np, model, outdir, project, features, part=part, weight=weight, simulator=simulator
+        hls4ml, np, model, outdir, project, features, part=part, weight=weight, simulator=simulator, fused=fused
     )
 
     d = y - golden
@@ -462,6 +482,7 @@ def _int32_widening_predict(
     simulator='x86',
     act_result='ap_fixed<32,16>',
     act_cfg=None,
+    fused=False,
 ):
     batch = 65536 // (256 * features)
     cfg = hls4ml.utils.config_from_keras_model(
@@ -475,6 +496,8 @@ def _int32_widening_predict(
     cfg['LayerName']['act']['Precision'] = {'result': act_result}
     if act_cfg is not None:
         cfg['LayerName']['act'].update(act_cfg)
+    if not fused:
+        cfg['LayerName']['act']['fuse_activation'] = False
     aie_model = hls4ml.converters.convert_from_keras_model(
         model,
         hls_config=cfg,
@@ -498,13 +521,13 @@ def _int32_widening_predict(
 
 
 def _int32_linear_check(
-    np, hls4ml, keras, outdir, project, features, sweep, *, part=None, weight='ap_fixed<16,6>', label=''
+    np, hls4ml, keras, outdir, project, features, sweep, *, part=None, weight='ap_fixed<16,6>', label='', fused=False
 ):
     scale, mult = _INT32_SWEEPS[sweep]
     codes = np.arange(-32768, 32768, dtype=np.int64)
     x = codes * mult
     model = _int32_widening_model(np, keras, 'linear', features, scale)
-    y = _int32_widening_predict(hls4ml, np, model, outdir, project, features, part=part, weight=weight)
+    y = _int32_widening_predict(hls4ml, np, model, outdir, project, features, part=part, weight=weight, fused=fused)
 
     n = int(np.count_nonzero(y != x))
     print(f'{label}I32 F{features} {sweep} linear: mismatches={n}/65536')
@@ -528,6 +551,7 @@ def _int32_tanh_check(
     weight='ap_fixed<16,6>',
     label='',
     simulator='x86',
+    fused=False,
 ):
     scale, mult = _INT32_SWEEPS[sweep]
     codes = np.arange(-32768, 32768, dtype=np.int64)
@@ -538,7 +562,7 @@ def _int32_tanh_check(
 
     model = _int32_widening_model(np, keras, 'tanh', features, scale)
     y = _int32_widening_predict(
-        hls4ml, np, model, outdir, project, features, part=part, weight=weight, simulator=simulator
+        hls4ml, np, model, outdir, project, features, part=part, weight=weight, simulator=simulator, fused=fused
     )
 
     d = y - golden
@@ -734,7 +758,9 @@ def _params(outdir):
     return dict(re.findall(r'(ACT_[A-Z_]+|VEC_SIZE)\s*=\s*([-\w]+)', hits[0].read_text()))
 
 
-def _write_elu_sandwich(hls4ml, model, outdir, project, *, act_result='ap_fixed<16,7>', act_cfg=None):
+def _write_elu_sandwich(
+    hls4ml, model, outdir, project, *, act_result='ap_fixed<16,7>', act_cfg=None, fused=False, part=None
+):
     """Convert the identity sandwich at the default part (no compile). The caller calls write()."""
     cfg = hls4ml.utils.config_from_keras_model(
         model, granularity='name', default_precision='ap_fixed<16,6>', backend='aie'
@@ -744,6 +770,8 @@ def _write_elu_sandwich(hls4ml, model, outdir, project, *, act_result='ap_fixed<
         cfg['LayerName'][name]['Precision'] = {'result': result}
     if act_cfg is not None:
         cfg['LayerName']['act'].update(act_cfg)
+    if not fused:
+        cfg['LayerName']['act']['fuse_activation'] = False
     return hls4ml.converters.convert_from_keras_model(
         model,
         hls_config=cfg,
@@ -752,7 +780,7 @@ def _write_elu_sandwich(hls4ml, model, outdir, project, *, act_result='ap_fixed<
         project_name=project,
         batch_size=16,
         iterations=256,
-        **_part_kw(None),
+        **_part_kw(part),
     )
 
 
@@ -828,7 +856,20 @@ def test_horner_degree_must_be_positive(tmp_path: Path):
 
 
 def _identity_elu_check(
-    np, hls4ml, keras, outdir, project, features, golden_d, other_d, *, part=None, weight=None, label='', act_cfg=None
+    np,
+    hls4ml,
+    keras,
+    outdir,
+    project,
+    features,
+    golden_d,
+    other_d,
+    *,
+    part=None,
+    weight=None,
+    label='',
+    act_cfg=None,
+    fused=False,
 ):
     fx = np.load(FIXTURES / 'elu_int16_frac10_horner.npz')
     golden = fx[f'golden_d{golden_d}'].astype(np.int64)
@@ -845,6 +886,7 @@ def _identity_elu_check(
         weight=weight,
         act_result='ap_fixed<16,7>',
         act_cfg=act_cfg,
+        fused=fused,
     )
     d = y - golden
     print(
@@ -855,7 +897,9 @@ def _identity_elu_check(
     assert not _exact(y, other)
 
 
-def _int32_elu_check(np, hls4ml, keras, outdir, project, features, *, part=None, weight='ap_fixed<16,6>', label=''):
+def _int32_elu_check(
+    np, hls4ml, keras, outdir, project, features, *, part=None, weight='ap_fixed<16,6>', label='', fused=False
+):
     scale, _ = _INT32_SWEEPS['coarse']
     fx = np.load(FIXTURES / 'elu_int32_frac16_horner.npz')
     golden = fx['golden_d7'].astype(np.int64)
@@ -871,6 +915,7 @@ def _int32_elu_check(np, hls4ml, keras, outdir, project, features, *, part=None,
         part=part,
         weight=weight,
         act_result='ap_fixed<32,17>',
+        fused=fused,
     )
     d = y - golden
     print(
@@ -937,3 +982,219 @@ def test_aie1_x86_int32_elu_vs_fixture_f8(tmp_path: Path):
     _require_vitis()
     np, hls4ml, keras = _imports()
     _int32_elu_check(np, hls4ml, keras, tmp_path / 'proj_aie1_i32_elu_f8', 'proj_aie1_i32_elu_f8', 8, **_AIE1_KW)
+
+
+# A Horner activation fused into the Dense that produces its input (fuse_activation is True by default).
+def _fused_dense_params(outdir):
+    """The one parameters.h under outdir that enables the fused activation, as its ACT_* values."""
+    hits = [p for p in Path(outdir).rglob('parameters.h') if 'USE_ACT = true' in p.read_text()]
+    assert len(hits) == 1, hits
+    text = hits[0].read_text()
+    return text, dict(re.findall(r'(ACT_[A-Z_]+)\s*=\s*([-\w]+)', text))
+
+
+@pytest.mark.aie_ir
+@pytest.mark.parametrize('fused', [True, False])
+def test_tanh_fuses_into_the_dense(tmp_path: Path, fused):
+    """A tanh after a Dense is one Dense kernel with the Horner epilogue when fused, else a standalone activation."""
+    from aie4ml.ir import get_backend_context
+
+    np, hls4ml, keras = _imports()
+    model = _identity_sandwich(np, keras, 'tanh')
+    outdir = tmp_path / f'proj_fuse_tanh_{fused}'
+    aie_model = _write_elu_sandwich(
+        hls4ml, model, outdir, f'proj_fuse_tanh_{fused}', act_result='ap_fixed<16,6>', fused=fused
+    )
+    acts = [n for n in get_backend_context(aie_model).ir.logical.nodes if n.op_type == 'activation']
+    aie_model.write()
+    if fused:
+        assert acts == []
+        text, vals = _fused_dense_params(outdir)
+        assert text.count('USE_ACT = true') == 1
+        assert vals['ACT_FN'] == '2'
+        assert vals['ACT_SHIFT'] == '4'
+    else:
+        assert len(acts) == 1
+        assert not any('USE_ACT = true' in p.read_text() for p in Path(outdir).rglob('parameters.h'))
+
+
+@pytest.mark.aie_ir
+def test_fuse_activation_must_be_bool(tmp_path: Path):
+    """A fuse_activation that is not True or False is refused at conversion, by name."""
+    np, hls4ml, keras = _imports()
+    model = _identity_sandwich(np, keras, 'tanh')
+    with pytest.raises(ValueError, match='fuse_activation must be True or False'):
+        _write_elu_sandwich(
+            hls4ml,
+            model,
+            tmp_path / 'proj_fuse_bool',
+            'proj_fuse_bool',
+            act_result='ap_fixed<16,6>',
+            act_cfg={'fuse_activation': 'yes'},
+            fused=True,
+        )
+
+
+@pytest.mark.aie_ir
+def test_fused_degree_over_cap_is_refused(tmp_path: Path):
+    """A horner_degree beyond the measured cap is refused for a fused activation too, at the Dense."""
+    np, hls4ml, keras = _imports()
+    model = _identity_sandwich(np, keras, 'tanh')
+    with pytest.raises(ConfigRefused, match='horner degree 10 exceeds the measured cap 9'):
+        _write_elu_sandwich(
+            hls4ml,
+            model,
+            tmp_path / 'proj_fused_deg_cap',
+            'proj_fused_deg_cap',
+            act_result='ap_fixed<16,6>',
+            act_cfg={'horner_degree': 10},
+            fused=True,
+        )
+
+
+@pytest.mark.aie_ir
+def test_fused_elu_carries_its_degree(tmp_path: Path):
+    """A fused ELU: no activation node; the Dense carries the Horner epilogue at the directive's degree, out_q 9."""
+    from aie4ml.ir import get_backend_context
+
+    np, hls4ml, keras = _imports()
+    model = _identity_sandwich(np, keras, 'elu', act_layer=keras.layers.ELU(name='act'))
+    outdir = tmp_path / 'proj_fused_elu_d5'
+    aie_model = _write_elu_sandwich(
+        hls4ml, model, outdir, 'proj_fused_elu_d5', act_cfg={'horner_degree': 5}, fused=True
+    )
+    acts = [n for n in get_backend_context(aie_model).ir.logical.nodes if n.op_type == 'activation']
+    aie_model.write()
+    assert acts == []
+    _, vals = _fused_dense_params(outdir)
+    assert vals['ACT_FN'] == '5'
+    assert vals['ACT_DEGREE'] == '5'
+    assert vals['ACT_OUT_Q'] == '9'
+    assert vals['ACT_SHIFT'] == '0'
+
+
+@pytest.mark.aie_ir
+@pytest.mark.requires_vitis
+def test_aie_x86_identity_tanh_fused_vs_fixture(tmp_path: Path):
+    """gen2 (xcve2802) int16 tanh fused into the Dense, 32 features, exact against the committed fixture."""
+    _require_vitis()
+    np, hls4ml, keras = _imports()
+    _identity_tanh_check(
+        np, hls4ml, keras, tmp_path / 'proj_fused_tanh_f32', 'proj_fused_tanh_f32', 32, label='FUSED ', fused=True
+    )
+
+
+@pytest.mark.aie_ir
+@pytest.mark.requires_vitis
+def test_aie1_x86_identity_tanh_fused_vs_fixture(tmp_path: Path):
+    """gen1 (xcvc1902) int16 tanh fused into the Dense, 16 features, exact against the committed fixture."""
+    _require_vitis()
+    np, hls4ml, keras = _imports()
+    _identity_tanh_check(
+        np,
+        hls4ml,
+        keras,
+        tmp_path / 'proj_aie1_fused_tanh_f16',
+        'proj_aie1_fused_tanh_f16',
+        16,
+        fused=True,
+        **{**_AIE1_KW, 'label': 'AIE1 FUSED '},
+    )
+
+
+@pytest.mark.aie_ir
+@pytest.mark.requires_vitis
+def test_aie_x86_int32_tanh_fused_vs_fixture(tmp_path: Path):
+    """gen2 (xcve2802) int32 tanh fused into the Dense, 16 features, coarse sweep, exact against the fixture."""
+    _require_vitis()
+    np, hls4ml, keras = _imports()
+    _int32_tanh_check(
+        np,
+        hls4ml,
+        keras,
+        tmp_path / 'proj_fused_i32_tanh_f16',
+        'proj_fused_i32_tanh_f16',
+        16,
+        'coarse',
+        label='FUSED ',
+        fused=True,
+    )
+
+
+@pytest.mark.aie_ir
+@pytest.mark.requires_vitis
+def test_aie1_x86_int32_tanh_fused_vs_fixture_f8(tmp_path: Path):
+    """gen1 (xcvc1902) int32 tanh fused into the Dense, 8 features, coarse sweep, exact against the fixture."""
+    _require_vitis()
+    np, hls4ml, keras = _imports()
+    _int32_tanh_check(
+        np,
+        hls4ml,
+        keras,
+        tmp_path / 'proj_aie1_fused_i32_tanh_f8',
+        'proj_aie1_fused_i32_tanh_f8',
+        8,
+        'coarse',
+        fused=True,
+        **{**_AIE1_KW, 'label': 'AIE1 FUSED '},
+    )
+
+
+@pytest.mark.aie_ir
+@pytest.mark.requires_vitis
+def test_aie_x86_identity_elu_d5_fused_vs_fixture(tmp_path: Path):
+    """gen2 (xcve2802) int16 ELU fused at Horner degree 5 from the directive, 32 features, exact against golden_d5."""
+    _require_vitis()
+    np, hls4ml, keras = _imports()
+    _identity_elu_check(
+        np,
+        hls4ml,
+        keras,
+        tmp_path / 'proj_fused_elu_d5_f32',
+        'proj_fused_elu_d5_f32',
+        32,
+        5,
+        7,
+        act_cfg={'horner_degree': 5},
+        label='FUSED ',
+        fused=True,
+    )
+
+
+# AIE-MLv2 (xc2ve3858): the same part string tests/ops/test_dense_vector.py uses for its MLv2 cases.
+_MLV2_PART = 'xc2ve3858-ssva2112-2mp-e-s'
+
+
+@pytest.mark.aie_ir
+def test_activation_on_aie_mlv2_is_refused_fused(tmp_path: Path):
+    """A fused Horner activation is refused on AIE-MLv2 (the Act:: headers define AIE and AIE-ML only)."""
+    np, hls4ml, keras = _imports()
+    model = _identity_sandwich(np, keras, 'tanh')
+    with pytest.raises(ConfigRefused, match='runs on AIE and AIE-ML only'):
+        _write_elu_sandwich(
+            hls4ml,
+            model,
+            tmp_path / 'proj_mlv2_fused',
+            'proj_mlv2_fused',
+            act_result='ap_fixed<16,6>',
+            fused=True,
+            part=_MLV2_PART,
+        ).write()
+
+
+@pytest.mark.aie_ir
+def test_activation_on_aie_mlv2_is_refused_unfused(tmp_path: Path):
+    """A standalone Horner activation is refused on AIE-MLv2 too (the activation family matches AIE and AIE-ML only)."""
+    np, hls4ml, keras = _imports()
+    model = _identity_sandwich(np, keras, 'tanh')
+    with pytest.raises(Exception, match=r'act_aie resolves in no design') as info:
+        _write_elu_sandwich(
+            hls4ml,
+            model,
+            tmp_path / 'proj_mlv2_unfused',
+            'proj_mlv2_unfused',
+            act_result='ap_fixed<16,6>',
+            fused=False,
+            part=_MLV2_PART,
+        ).write()
+    print(f'MLV2 UNFUSED refusal: {type(info.value).__name__}: {str(info.value)[:200]}')

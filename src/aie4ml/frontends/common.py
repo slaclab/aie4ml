@@ -16,7 +16,9 @@ _DIRECTIVE_FIELDS = {
     'io_route': ('inputs', 'outputs'),
     'hccs': ('B', 'S', 'Dmax', 'param_sets', 'inv_shift', 'use_clb'),
 }
-DIRECTIVES = frozenset({*_DIRECTIVE_FIELDS, 'layout', 'ports', 'approximation', 'input_fold', 'horner_degree'})
+DIRECTIVES = frozenset(
+    {*_DIRECTIVE_FIELDS, 'layout', 'ports', 'approximation', 'input_fold', 'horner_degree', 'fuse_activation'}
+)
 LAYER_NODE_SUFFIX = '_aie'  # a layer's node is `<layer>_aie`
 
 
@@ -111,6 +113,12 @@ def normalize_directives(name: str, raw: Any) -> Dict[str, Any]:
         if isinstance(degree, bool) or not isinstance(degree, int) or degree < 1:
             raise ValueError(f'{name}: horner_degree must be a positive integer, got {degree!r}.')
         directives['horner_degree'] = degree
+
+    if 'fuse_activation' in raw:
+        fuse = raw['fuse_activation']
+        if not isinstance(fuse, bool):
+            raise ValueError(f'{name}: fuse_activation must be True or False, got {fuse!r}.')
+        directives['fuse_activation'] = fuse
 
     if 'hccs' in raw:
         directives['hccs'] = _group(name, 'hccs', raw['hccs'])

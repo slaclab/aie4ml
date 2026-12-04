@@ -41,6 +41,10 @@ def _within_one_code(y, ref):
     return int(np.max(np.abs(np.asarray(y, np.int64) - np.asarray(ref, np.int64)))) <= 1
 
 
+def _exact(y, ref):
+    return bool(np.array_equal(np.asarray(y, np.int64), np.asarray(ref, np.int64)))
+
+
 @pytest.mark.aie_ir
 @pytest.mark.requires_vitis
 def test_aie_compile_x86_sim_tanh(tmp_path: Path):
@@ -371,7 +375,7 @@ def _identity_tanh_check(
         f'max|y/1024 - tanh(x/1024)|={float(np.max(np.abs(y / 1024.0 - np.tanh(codes / 1024.0))))}'
     )
 
-    assert _within_one_code(y, golden)
+    assert _exact(y, golden)
     assert not _within_one_code(y, raw)
 
 
@@ -387,7 +391,7 @@ def test_aie_x86_identity_linear_control(tmp_path: Path):
 @pytest.mark.aie_ir
 @pytest.mark.requires_vitis
 def test_aie_x86_identity_tanh_vs_fixture(tmp_path: Path):
-    """Identity sandwich with tanh, judged against the committed fixture (within 1 code at frac 10)."""
+    """Identity sandwich with tanh, judged against the committed fixture (equal to the fixture exactly at frac 10)."""
     _require_vitis()
     np, hls4ml, keras = _imports()
     _identity_tanh_check(np, hls4ml, keras, tmp_path / 'proj_id_tanh_f16', 'proj_id_tanh_f16', 16)
@@ -408,7 +412,7 @@ def test_aie_x86_identity_linear_control_f32(tmp_path: Path):
 @pytest.mark.aie_ir
 @pytest.mark.requires_vitis
 def test_aie_x86_identity_tanh_vs_fixture_f32(tmp_path: Path):
-    """32-feature identity sandwich (32-lane kernel on AIE-ML) with tanh, within 1 code of the committed fixture."""
+    """32-feature identity sandwich (32-lane kernel on AIE-ML) with tanh, equal to the committed fixture exactly."""
     _require_vitis()
     np, hls4ml, keras = _imports()
     _identity_tanh_check(np, hls4ml, keras, tmp_path / 'proj_id_tanh_f32', 'proj_id_tanh_f32', 32)
@@ -526,7 +530,7 @@ def _int32_tanh_check(
         f'max|y/65536 - tanh(x/65536)|={float(np.max(np.abs(y / 65536.0 - np.tanh(x / 65536.0))))}'
     )
 
-    assert _within_one_code(y, golden)
+    assert _exact(y, golden)
     assert not _within_one_code(y, raw)
 
 
@@ -545,7 +549,7 @@ def test_aie_x86_int32_linear_control(tmp_path: Path, sweep):
 @pytest.mark.requires_vitis
 @pytest.mark.parametrize('sweep', ['coarse', 'fine'])
 def test_aie_x86_int32_tanh_vs_fixture(tmp_path: Path, sweep):
-    """Int32 tanh at 16 lanes, judged against the committed int32 fixture (within 1 code at frac 16)."""
+    """Int32 tanh at 16 lanes, judged against the committed int32 fixture (equal to the fixture exactly at frac 16)."""
     _require_vitis()
     np, hls4ml, keras = _imports()
     name = f'proj_i32_tanh_{sweep}'
@@ -582,7 +586,7 @@ def test_aie1_x86_identity_linear_control(tmp_path: Path):
 @pytest.mark.aie_ir
 @pytest.mark.requires_vitis
 def test_aie1_x86_identity_tanh_vs_fixture(tmp_path: Path):
-    """AIE (gen1) identity sandwich, 16 lanes at int16, tanh: within 1 code of the committed fixture at frac 10."""
+    """AIE (gen1) identity sandwich, 16 lanes at int16, tanh: equal to the committed fixture exactly at frac 10."""
     _require_vitis()
     np, hls4ml, keras = _imports()
     _identity_tanh_check(np, hls4ml, keras, tmp_path / 'proj_aie1_id_tanh_f16', 'proj_aie1_id_tanh_f16', 16, **_AIE1_KW)
@@ -603,7 +607,7 @@ def test_aie1_x86_int32_linear_control(tmp_path: Path, sweep):
 @pytest.mark.requires_vitis
 @pytest.mark.parametrize('sweep', ['coarse', 'fine'])
 def test_aie1_x86_int32_tanh_vs_fixture(tmp_path: Path, sweep):
-    """AIE (gen1) int32 tanh, 16 features (two 8-lane vectors per row), within 1 code of the int32 fixture."""
+    """AIE (gen1) int32 tanh, 16 features (two 8-lane vectors per row), equal to the int32 fixture exactly."""
     _require_vitis()
     np, hls4ml, keras = _imports()
     name = f'proj_aie1_i32_tanh_{sweep}'

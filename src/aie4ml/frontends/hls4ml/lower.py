@@ -98,6 +98,12 @@ class LowerToAieIr(ModelOptimizerPass):
             )
             self._collect_metadata(layer, node)
             node.directives.update(extract_layer_directives(layer, model))
+            if (
+                node.op_type == 'activation'
+                and 'act_precision' not in node.directives
+                and getattr(model.config, 'layer_name_precision', {}).get(f'{layer.name.lower()}_result') == 'auto'
+            ):
+                node.directives['act_precision'] = 'auto'
 
             if node.op_type in ('dense', 'conv2d'):
                 weight_tv, bias_tv = _create_weight_tensors(layer, graph)

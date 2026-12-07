@@ -53,3 +53,100 @@ def test_cross_check_against_fixture(fn):
             continue
         _, dtype, frac, cap = row
         assert pm.max_degree_for(fn, dtype, frac) == cap, row
+
+
+def test_min_frac_for_odd_forms():
+    """The minimum input frac for the odd-form u = x*x path; gelu/elu have no such minimum."""
+    from aie4ml.op_impls.families.activation import precision_model as P
+
+    got = [
+        P.min_frac_for(f, d)
+        for f, d in [
+            ('tanh', 'int16'),
+            ('sigmoid', 'int16'),
+            ('tanh', 'int32'),
+            ('sigmoid', 'int32'),
+            ('gelu', 'int16'),
+            ('elu', 'int32'),
+        ]
+    ]
+    assert got == [5, 4, 13, 12, 1, 1]
+
+
+@pytest.mark.parametrize(
+    'fn, dtype, frac',
+    [
+        ('tanh', 'int16', 4),
+        ('sigmoid', 'int16', 3),
+        ('tanh', 'int32', 12),
+        ('sigmoid', 'int32', 11),
+        ('tanh', 'int32', 6),
+        ('tanh', 'int32', 10),
+    ],
+)
+def test_check_horner_params_refuses_low_odd_frac(fn, dtype, frac):
+    """An odd-form input frac below its minimum is refused at convert time."""
+    from aie4ml.errors import ConfigRefused
+    from aie4ml.op_impls.families.activation.activation import check_horner_params
+
+    with pytest.raises(ConfigRefused, match='below the odd-form minimum frac'):
+        check_horner_params('act', fn, dtype, frac, 3, 0)
+
+
+@pytest.mark.parametrize(
+    'fn, dtype, frac',
+    [
+        ('tanh', 'int16', 5),
+        ('sigmoid', 'int16', 4),
+        ('tanh', 'int32', 13),
+        ('sigmoid', 'int32', 12),
+        ('gelu', 'int16', 1),
+    ],
+)
+def test_check_horner_params_admits_min_odd_frac(fn, dtype, frac):
+    """Positive twin of the refusal: the minimum frac itself is admitted."""
+    from aie4ml.op_impls.families.activation.activation import check_horner_params
+
+    check_horner_params('act', fn, dtype, frac, 3, 0)
+
+
+def test_horner_params_degree_above_table_is_config_refused():
+    """A degree above the measured cap is a ConfigRefused, even when it is also above the coefficient table."""
+    import types
+
+    from aie4ml.errors import ConfigRefused
+    from aie4ml.op_impls.families.activation.activation import horner_params
+
+    storage_in = types.SimpleNamespace(format='int16', frac=10, width=16)
+    storage_out = types.SimpleNamespace(format='int16', frac=14, width=16)
+    with pytest.raises(ConfigRefused, match='exceeds the measured cap 9'):
+        horner_params('act', 'tanh', storage_in, storage_out, 14)
+
+
+@pytest.mark.parametrize('dtype', ['int8', 'uint8', 'uint16', 'uint32', 'bfloat16', 'float32', 'int4'])
+@pytest.mark.parametrize('generation', ['AIE', 'AIE-ML'])
+def test_check_act_format_refuses_unsupported(dtype, generation):
+    """Only int16 and int32 are activation input formats on either generation."""
+    from aie4ml.errors import ConfigRefused
+    from aie4ml.op_impls.families.activation.activation import check_act_format
+
+    with pytest.raises(ConfigRefused, match='supported: int16, int32'):
+        check_act_format('act', dtype, generation)
+
+
+@pytest.mark.parametrize('dtype', ['int16', 'int32'])
+@pytest.mark.parametrize('generation', ['AIE', 'AIE-ML'])
+def test_check_act_format_admits_int16_int32(dtype, generation):
+    from aie4ml.op_impls.families.activation.activation import check_act_format
+
+    check_act_format('act', dtype, generation)
+
+
+def test_negative_shift_names_nearest_precision():
+    """A negative output shift names the nearest working output precision and the degree cap."""
+    from aie4ml.errors import ConfigRefused
+    from aie4ml.op_impls.families.activation.activation import check_horner_params
+
+    with pytest.raises(ConfigRefused, match='would need a widen') as exc:
+        check_horner_params('act', 'gelu', 'int16', 10, 7, -1)
+    assert 'nearest working output: frac 9' in str(exc.value)

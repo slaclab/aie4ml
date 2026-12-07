@@ -161,3 +161,26 @@ def out_q_for(fn: str, dtype: str, frac: int, degree: int) -> int:
         tail_live = (1 << mag) > (RANGE[fn] << frac)
         q = min(q, frac - 1 if tail_live else frac)
     return q
+
+
+#: Functions whose Poly<>::sym is odd (tanh) or odd about 1/2 (sigmoid) -- the u = x*x
+#: path of activation_functions.hh needs usq_shift >= 0 there (static_assert(!odd || usq_shift >= 0)).
+#: gelu and elu are neither, so they carry no such constraint.
+ODD_FORM = frozenset({'tanh', 'sigmoid'})
+
+
+def frac_u_for(fn: str, dtype: str) -> int:
+    """Fractional bits of u = x*x for this function and storage dtype."""
+    return magnitude_bits(dtype) - 2 * int(math.floor(math.log2(RANGE[fn]))) - 1
+
+
+def usq_shift_for(fn: str, dtype: str, frac: int) -> int:
+    """Shift taking u = x*x from 2*frac fractional bits down to frac_u_for; negative is refused for ODD_FORM."""
+    return 2 * frac - frac_u_for(fn, dtype)
+
+
+def min_frac_for(fn: str, dtype: str) -> int:
+    """Smallest input frac that keeps usq_shift >= 0 for an odd-form function; 1 otherwise."""
+    if fn in ODD_FORM:
+        return -(-frac_u_for(fn, dtype) // 2)
+    return 1

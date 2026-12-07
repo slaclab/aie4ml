@@ -17,7 +17,16 @@ _DIRECTIVE_FIELDS = {
     'hccs': ('B', 'S', 'Dmax', 'param_sets', 'inv_shift', 'use_clb'),
 }
 DIRECTIVES = frozenset(
-    {*_DIRECTIVE_FIELDS, 'layout', 'ports', 'approximation', 'input_fold', 'horner_degree', 'fuse_activation'}
+    {
+        *_DIRECTIVE_FIELDS,
+        'layout',
+        'ports',
+        'approximation',
+        'input_fold',
+        'horner_degree',
+        'fuse_activation',
+        'act_precision',
+    }
 )
 LAYER_NODE_SUFFIX = '_aie'  # a layer's node is `<layer>_aie`
 
@@ -119,6 +128,12 @@ def normalize_directives(name: str, raw: Any) -> Dict[str, Any]:
         if not isinstance(fuse, bool):
             raise ValueError(f'{name}: fuse_activation must be True or False, got {fuse!r}.')
         directives['fuse_activation'] = fuse
+
+    if 'act_precision' in raw:
+        mode = raw['act_precision']
+        if mode not in ('auto', 'pinned'):
+            raise ValueError(f"{name}: act_precision must be 'auto' or 'pinned', got {mode!r}.")
+        directives['act_precision'] = mode
 
     if 'hccs' in raw:
         directives['hccs'] = _group(name, 'hccs', raw['hccs'])

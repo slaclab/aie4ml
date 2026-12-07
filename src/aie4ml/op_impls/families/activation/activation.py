@@ -24,7 +24,14 @@ from ...utils.precision import infer_accumulator_tag, resolve_exact_storage_dtyp
 from ...utils.tensor_view import microtile_from_staging
 from ..elementwise.common import elementwise_vec_size
 from .config import ActivationConfig, ActivationFlags
-from .precision_model import max_degree_for, out_q_for
+from .precision_model import (
+    ODD_FORM,
+    frac_u_for,
+    max_degree_for,
+    min_frac_for,
+    out_q_for,
+    usq_shift_for,
+)
 from .resolver import ACT_FN_IDS
 
 #: activation_functions.hh: Act::horner (the only table-free, non-identity method).
@@ -36,9 +43,21 @@ METHOD_HORNER = 1
 #: lower degree than it asked for.
 DEFAULT_DEGREE = 7
 
-#: activation_functions.hh: horner has no int8 path (static_assert-refused there; this
-#: variant refuses the same combination at resolution instead of letting a kernel fail to compile).
-HORNER_UNSUPPORTED_FORMATS = frozenset({'int8', 'uint8'})
+#: Input formats the activation family accepts, per generation (key = device.generation). Anything
+#: else is refused with ConfigRefused in resolve() (check_act_format), naming the supported formats.
+ACT_FORMATS = {
+    'AIE': {'int16': 'horner', 'int32': 'horner'},
+    'AIE-ML': {'int16': 'horner', 'int32': 'horner'},
+}
+
+
+def check_act_format(name: str, fmt: str, generation: str) -> None:
+    """Refuse an activation input format outside ACT_FORMATS[generation]."""
+    if fmt not in ACT_FORMATS[generation]:
+        raise ConfigRefused(
+            f'{name}: activation input format {fmt!r} is not supported on {generation}; '
+            f'supported: {", ".join(sorted(ACT_FORMATS[generation]))} (horner)'
+        )
 
 
 @dataclass(frozen=True)
@@ -51,17 +70,24 @@ class HornerParams:
     shift: int
 
 
-def horner_params(activation: str, in_storage, out_storage, requested_degree) -> HornerParams:
+def horner_params(name: str, activation: str, in_storage, out_storage, requested_degree) -> HornerParams:
     """Degree, out_q and output shift of a Horner `activation` reading `in_storage` and writing `out_storage`."""
     dtype_str, frac_in = in_storage.format, int(in_storage.frac)
     cap = max_degree_for(activation, dtype_str, frac_in)
+    if requested_degree is not None and int(requested_degree) > cap:
+        raise ConfigRefused(
+            f'{name}: horner degree {requested_degree} exceeds the measured cap '
+            f'{cap} for {activation!r} at frac {frac_in} ({dtype_str}) -- use a lower '
+            'degree or the lut method'
+        )
     degree = int(requested_degree) if requested_degree is not None else min(DEFAULT_DEGREE, cap)
     out_q = out_q_for(activation, dtype_str, frac_in, degree)
     return HornerParams(ACT_FN_IDS[activation], METHOD_HORNER, degree, frac_in, out_q, out_q - int(out_storage.frac))
 
 
 def check_horner_params(name: str, activation: str, dtype_str: str, frac_in: int, degree: int, shift: int) -> None:
-    """Refuse a degree over the measured cap or a negative output shift (the standalone and the fused path alike)."""
+    """Refuse a degree over the measured cap, an odd-form input frac below its minimum, or a
+    negative output shift (the standalone and the fused path alike)."""
     cap = max_degree_for(activation, dtype_str, frac_in)
     if degree > cap:
         raise ConfigRefused(
@@ -69,11 +95,22 @@ def check_horner_params(name: str, activation: str, dtype_str: str, frac_in: int
             f'{cap} for {activation!r} at frac {frac_in} ({dtype_str}) -- use a lower '
             'degree or the lut method'
         )
+    if activation in ODD_FORM and usq_shift_for(activation, dtype_str, frac_in) < 0:
+        raise ConfigRefused(
+            f'{name}: {activation!r} at input frac {frac_in} ({dtype_str}) is below the odd-form minimum frac '
+            f'{min_frac_for(activation, dtype_str)} '
+            f'(u = x*x needs 2*frac >= frac_u = {frac_u_for(activation, dtype_str)}) '
+            f"-- raise the producer's output frac to at least {min_frac_for(activation, dtype_str)}"
+        )
     if shift < 0:
+        out_q = out_q_for(activation, dtype_str, frac_in, degree)
+        width = 16 if dtype_str == 'int16' else 32
         raise ConfigRefused(
             f"{name}: declared output frac exceeds this horner config's out_q by "
             f'{-shift} bits -- would need a widen, not supported by this variant '
             'yet (V1 limitation)'
+            f' -- nearest working output: frac {out_q} (ap_fixed<{width},{width - out_q}>), '
+            f'max horner degree at input frac {frac_in}: {cap}'
         )
 
 
@@ -114,7 +151,9 @@ class ActivationHornerOpImplVariant(OpImplVariant):
     graph_name = 'activation_graph'
     param_template = 'activation'
     plevel = 10
-    supported_directives: ClassVar[frozenset] = frozenset({'parallelism', 'horner_degree', 'fuse_activation'})
+    supported_directives: ClassVar[frozenset] = frozenset(
+        {'parallelism', 'horner_degree', 'fuse_activation', 'act_precision'}
+    )
 
     def matches(self, node: OpNode, device, directives) -> bool:
         # the Act:: headers define AIE and AIE-ML only (__AIE_ARCH__ 10, 20)
@@ -123,9 +162,7 @@ class ActivationHornerOpImplVariant(OpImplVariant):
         requested_method = directives.get('method')
         if requested_method is not None and str(requested_method).lower() != 'horner':
             return False
-        in_tensor = input_tensor_for_role(node, 'lhs')
-        storage = resolve_exact_storage_dtype(in_tensor.precision, namespace='lhs', layer_name=node.name)
-        return storage.format not in HORNER_UNSUPPORTED_FORMATS
+        return True
 
     def resolve(self, node: OpNode, device, directives, input_contracts) -> ActivationConfig:
         parallel_cfg = dict(directives.get('parallelism') or {})
@@ -137,6 +174,7 @@ class ActivationHornerOpImplVariant(OpImplVariant):
             'lhs': resolve_exact_storage_dtype(in_tensor.precision, namespace='lhs', layer_name=node.name),
             'output': resolve_exact_storage_dtype(out_tensor.precision, namespace='output', layer_name=node.name),
         }
+        check_act_format(node.name, precision['lhs'].format, device.generation)
         elem_bytes = max(1, precision['lhs'].width // 8)
         # Device-native width (aie4ml's elementwise convention): int16 -> 32 lanes, int32 -> 16 on
         # AIE-ML; half that on AIE. The Horner chain (act_horner.hh) is written on V::size() and the
@@ -186,7 +224,9 @@ class ActivationHornerOpImplVariant(OpImplVariant):
 
         activation = str(node.metadata.get('activation', '')).lower()
 
-        hp = horner_params(activation, precision['lhs'], precision['output'], directives.get('horner_degree'))
+        hp = horner_params(
+            node.name, activation, precision['lhs'], precision['output'], directives.get('horner_degree')
+        )
         shift, out_q = hp.shift, hp.out_q
         accumulator_tag = infer_accumulator_tag(device, precision['lhs'], precision['lhs'])
 

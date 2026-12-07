@@ -212,7 +212,7 @@ class _DenseVariantBase(_MatmulFamilyVariantBase):
             rows_precision = fused_act.input_precision
             rows = resolve_exact_storage_dtype(rows_precision, namespace='rows', layer_name=node.name)
             rounding_rows = rows
-            hp = horner_params(fused_act.activation, rows, precision['output'], fused_act.horner_degree)
+            hp = horner_params(node.name, fused_act.activation, rows, precision['output'], fused_act.horner_degree)
             act = DenseActConfig(
                 fused_act.activation,
                 hp.fn,

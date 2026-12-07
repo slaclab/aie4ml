@@ -83,6 +83,7 @@ def extract_layer_directives(layer, model) -> Dict[str, Any]:
         'input_fold',
         'horner_degree',
         'fuse_activation',
+        'act_precision',
     ):
         value = cfg(layer, key)
         if value is not None:

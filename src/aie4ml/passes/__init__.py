@@ -1,5 +1,6 @@
 """Optimizer passes specific to the AIE backend."""
 
+from .activation_precision import ResolveActivationPrecision
 from .base import AIEPass, run_aie_passes
 from .choose_parallelism import ChooseParallelism
 from .fold_apply_alpha import FoldApplyAlpha
@@ -37,6 +38,7 @@ __all__ = [
     'FoldBias',
     'FoldScale',
     'ForceFloatMode',
+    'ResolveActivationPrecision',
     'FoldViewOps',
     'CompactBufferRank',
     'ContiguousMemtileTiles',

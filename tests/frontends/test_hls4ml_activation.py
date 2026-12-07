@@ -759,13 +759,25 @@ def _params(outdir):
 
 
 def _write_elu_sandwich(
-    hls4ml, model, outdir, project, *, act_result='ap_fixed<16,7>', act_cfg=None, fused=False, part=None
+    hls4ml,
+    model,
+    outdir,
+    project,
+    *,
+    act_result='ap_fixed<16,7>',
+    act_cfg=None,
+    fused=False,
+    part=None,
+    dense0_result='ap_fixed<16,6>',
 ):
     """Convert the identity sandwich at the default part (no compile). The caller calls write()."""
     cfg = hls4ml.utils.config_from_keras_model(
         model, granularity='name', default_precision='ap_fixed<16,6>', backend='aie'
     )
-    results = {'dense0': 'ap_fixed<16,6>', 'act': act_result, 'dense1': act_result}
+    if act_result is None:  # the activation's output precision stays unset ('auto')
+        results = {'dense0': dense0_result, 'dense1': 'ap_fixed<16,6>'}
+    else:
+        results = {'dense0': dense0_result, 'act': act_result, 'dense1': act_result}
     for name, result in results.items():
         cfg['LayerName'][name]['Precision'] = {'result': result}
     if act_cfg is not None:
@@ -1198,3 +1210,282 @@ def test_activation_on_aie_mlv2_is_refused_unfused(tmp_path: Path):
             part=_MLV2_PART,
         ).write()
     print(f'MLV2 UNFUSED refusal: {type(info.value).__name__}: {str(info.value)[:200]}')
+
+
+@pytest.mark.aie_ir
+def test_odd_form_low_frac_is_refused(tmp_path: Path):
+    """A tanh input at frac 4 (below the odd-form minimum 5) is refused at conversion."""
+    np, hls4ml, keras = _imports()
+    model = _identity_sandwich(np, keras, 'tanh')
+    with pytest.raises(ConfigRefused, match='below the odd-form minimum frac 5'):
+        _write_elu_sandwich(
+            hls4ml,
+            model,
+            tmp_path / 'proj_odd_low',
+            'proj_odd_low',
+            dense0_result='ap_fixed<16,12>',
+            act_result='ap_fixed<16,2>',
+        )
+
+
+@pytest.mark.aie_ir
+def test_odd_form_min_frac_resolves(tmp_path: Path):
+    """Positive twin: a tanh input at the minimum frac 5 converts and writes."""
+    np, hls4ml, keras = _imports()
+    model = _identity_sandwich(np, keras, 'tanh')
+    outdir = tmp_path / 'proj_odd_min'
+    aie_model = _write_elu_sandwich(
+        hls4ml,
+        model,
+        outdir,
+        'proj_odd_min',
+        dense0_result='ap_fixed<16,11>',
+        act_result='ap_fixed<16,2>',
+    )
+    aie_model.write()
+
+
+@pytest.mark.aie_ir
+def test_degree_above_table_is_refused(tmp_path: Path):
+    """A tanh horner_degree of 14, above the coefficient table and the cap, is a ConfigRefused."""
+    np, hls4ml, keras = _imports()
+    model = _identity_sandwich(np, keras, 'tanh')
+    with pytest.raises(ConfigRefused, match='horner degree 14 exceeds the measured cap 9'):
+        _write_elu_sandwich(
+            hls4ml,
+            model,
+            tmp_path / 'proj_deg_table',
+            'proj_deg_table',
+            act_result='ap_fixed<16,6>',
+            act_cfg={'horner_degree': 14},
+        )
+
+
+@pytest.mark.aie_ir
+@pytest.mark.skip(
+    reason='NotImplementedError: dense1_aie: unsupported int8 x int16 precision mix; '
+    'its accumulator output shift may be negative, which the current kernels do not support.'
+)
+def test_int8_input_is_refused_by_format(tmp_path: Path):
+    """An int8 activation input is refused by format, naming the supported formats."""
+    np, hls4ml, keras = _imports()
+    model = _identity_sandwich(np, keras, 'tanh')
+    with pytest.raises(ConfigRefused, match="activation input format 'int8' is not supported"):
+        _write_elu_sandwich(
+            hls4ml,
+            model,
+            tmp_path / 'proj_int8',
+            'proj_int8',
+            dense0_result='ap_fixed<8,3>',
+            act_result='ap_fixed<8,3>',
+        )
+
+
+@pytest.mark.aie_ir
+def test_odd_form_low_frac_is_refused_fused(tmp_path: Path):
+    """The odd-form refusal also holds when tanh is fused into the Dense."""
+    np, hls4ml, keras = _imports()
+    model = _identity_sandwich(np, keras, 'tanh')
+    with pytest.raises(ConfigRefused, match='below the odd-form minimum frac 5'):
+        _write_elu_sandwich(
+            hls4ml,
+            model,
+            tmp_path / 'proj_odd_low_fused',
+            'proj_odd_low_fused',
+            dense0_result='ap_fixed<16,12>',
+            act_result='ap_fixed<16,2>',
+            fused=True,
+        )
+
+
+@pytest.mark.aie_ir
+def test_degree_above_table_is_refused_fused(tmp_path: Path):
+    """A tanh horner_degree of 14 is refused when tanh is fused into the Dense."""
+    np, hls4ml, keras = _imports()
+    model = _identity_sandwich(np, keras, 'tanh')
+    with pytest.raises(ConfigRefused, match='horner degree 14 exceeds the measured cap 9'):
+        _write_elu_sandwich(
+            hls4ml,
+            model,
+            tmp_path / 'proj_deg_table_fused',
+            'proj_deg_table_fused',
+            act_result='ap_fixed<16,6>',
+            act_cfg={'horner_degree': 14},
+            fused=True,
+        )
+
+
+@pytest.mark.aie_ir
+def test_auto_precision_tanh_default(tmp_path: Path, caplog):
+    """An activation left at 'auto' output precision takes the precision its Horner kernel produces: tanh at int16
+    frac 10, degree 7 gives out_q 14, ap_fixed<16,2>, shift 0, and the pass logs it once."""
+    import logging
+
+    from aie4ml.op_impls.families.activation.precision_model import out_q_for
+
+    assert out_q_for('tanh', 'int16', 10, 7) == 14
+    np, hls4ml, keras = _imports()
+    model = _identity_sandwich(np, keras, 'tanh')
+    outdir = tmp_path / 'proj_auto_tanh'
+    caplog.set_level(logging.INFO, logger='aie4ml.passes.activation_precision')
+    aie_model = _write_elu_sandwich(hls4ml, model, outdir, 'proj_auto_tanh', act_result=None)
+    aie_model.write()
+    p = _params(outdir)
+    assert p['ACT_OUT_Q'] == '14'
+    assert p['ACT_SHIFT'] == '0'
+    hits = [
+        r for r in caplog.records if 'output precision set to ap_fixed<16,2> (out_q 14, degree 7)' in r.getMessage()
+    ]
+    assert len(hits) == 1, [r.getMessage() for r in caplog.records]
+
+
+@pytest.mark.aie_ir
+def test_auto_precision_gelu_resolves(tmp_path: Path):
+    """gelu at int16 frac 10 (refused today) resolves under 'auto': out_q 9, shift 0."""
+    np, hls4ml, keras = _imports()
+    model = _identity_sandwich(np, keras, 'gelu')
+    outdir = tmp_path / 'proj_auto_gelu'
+    aie_model = _write_elu_sandwich(hls4ml, model, outdir, 'proj_auto_gelu', act_result=None)
+    aie_model.write()
+    p = _params(outdir)
+    assert p['ACT_OUT_Q'] == '9'
+    assert p['ACT_SHIFT'] == '0'
+
+
+@pytest.mark.aie_ir
+def test_pinned_gelu_default_precision_is_refused(tmp_path: Path):
+    """act_precision 'pinned' keeps the unset precision as written, so the widen refusal fires."""
+    np, hls4ml, keras = _imports()
+    model = _identity_sandwich(np, keras, 'gelu')
+    with pytest.raises(ConfigRefused, match='would need a widen'):
+        _write_elu_sandwich(
+            hls4ml,
+            model,
+            tmp_path / 'proj_pinned_gelu',
+            'proj_pinned_gelu',
+            act_result=None,
+            act_cfg={'act_precision': 'pinned'},
+        )
+
+
+@pytest.mark.aie_ir
+def test_user_precision_is_kept(tmp_path: Path):
+    """A user-set activation precision is kept: ap_fixed<16,4> (frac 12) stays. The kernel's out_q is still 14 for
+    tanh, so the shift that brings it to frac 12 is 2 and the IR output keeps frac 12."""
+    from aie4ml.ir import get_backend_context
+
+    np, hls4ml, keras = _imports()
+    model = _identity_sandwich(np, keras, 'tanh')
+    outdir = tmp_path / 'proj_user_prec'
+    aie_model = _write_elu_sandwich(hls4ml, model, outdir, 'proj_user_prec', act_result='ap_fixed<16,4>')
+    aie_model.write()
+    p = _params(outdir)
+    assert p['ACT_OUT_Q'] == '14'
+    assert p['ACT_SHIFT'] == '2'
+    nodes = {n.name: n for n in get_backend_context(aie_model).ir.logical.nodes}
+    assert nodes['act_aie'].outputs[0].precision.frac == 12
+
+
+@pytest.mark.aie_ir
+def test_auto_directive_overrides_user_precision(tmp_path: Path):
+    """act_precision 'auto' replaces a user-set precision with the Horner-derived one (out_q 14, shift 0)."""
+    np, hls4ml, keras = _imports()
+    model = _identity_sandwich(np, keras, 'tanh')
+    outdir = tmp_path / 'proj_auto_over'
+    aie_model = _write_elu_sandwich(
+        hls4ml,
+        model,
+        outdir,
+        'proj_auto_over',
+        act_result='ap_fixed<16,4>',
+        act_cfg={'act_precision': 'auto'},
+    )
+    aie_model.write()
+    p = _params(outdir)
+    assert p['ACT_OUT_Q'] == '14'
+    assert p['ACT_SHIFT'] == '0'
+
+
+@pytest.mark.aie_ir
+def test_auto_precision_follows_horner_degree(tmp_path: Path):
+    """The derived out_q follows the degree in use: elu at degree 5 gives the precision model's out_q for degree 5."""
+    from aie4ml.op_impls.families.activation.precision_model import out_q_for
+
+    np, hls4ml, keras = _imports()
+    model = _identity_sandwich(np, keras, 'elu')
+    outdir = tmp_path / 'proj_auto_deg'
+    aie_model = _write_elu_sandwich(
+        hls4ml,
+        model,
+        outdir,
+        'proj_auto_deg',
+        act_result=None,
+        act_cfg={'horner_degree': 5},
+    )
+    aie_model.write()
+    p = _params(outdir)
+    assert p['ACT_DEGREE'] == '5'
+    assert p['ACT_OUT_Q'] == str(out_q_for('elu', 'int16', 10, 5))
+
+
+@pytest.mark.aie_ir
+def test_auto_precision_fused(tmp_path: Path):
+    """Fused into the Dense, the activation node is gone and the Dense's output carries the derived frac 14."""
+    from aie4ml.ir import get_backend_context
+
+    np, hls4ml, keras = _imports()
+    model = _identity_sandwich(np, keras, 'tanh')
+    outdir = tmp_path / 'proj_auto_fused'
+    aie_model = _write_elu_sandwich(hls4ml, model, outdir, 'proj_auto_fused', act_result=None, fused=True)
+    aie_model.write()
+    nodes = {n.name: n for n in get_backend_context(aie_model).ir.logical.nodes}
+    assert not [n for n in nodes.values() if n.op_type == 'activation']
+    assert nodes['dense0_aie'].outputs[0].precision.frac == 14
+
+
+@pytest.mark.aie_ir
+def test_auto_precision_reaches_the_consumer(tmp_path: Path):
+    """Standalone, the activation's output carries frac 14 and is the input the next Dense reads."""
+    from aie4ml.ir import get_backend_context
+
+    np, hls4ml, keras = _imports()
+    model = _identity_sandwich(np, keras, 'tanh')
+    outdir = tmp_path / 'proj_auto_consumer'
+    aie_model = _write_elu_sandwich(hls4ml, model, outdir, 'proj_auto_consumer', act_result=None)
+    aie_model.write()
+    nodes = {n.name: n for n in get_backend_context(aie_model).ir.logical.nodes}
+    act_out = nodes['act_aie'].outputs[0]
+    assert act_out.precision.frac == 14
+    assert act_out.name in [t.name for t in nodes['dense1_aie'].inputs]
+
+
+@pytest.mark.aie_ir
+def test_act_precision_invalid_value(tmp_path: Path):
+    """act_precision takes only 'auto' or 'pinned'; anything else is refused at conversion."""
+    np, hls4ml, keras = _imports()
+    model = _identity_sandwich(np, keras, 'tanh')
+    with pytest.raises(ValueError, match="act_precision must be 'auto' or 'pinned'"):
+        _write_elu_sandwich(
+            hls4ml,
+            model,
+            tmp_path / 'proj_act_invalid',
+            'proj_act_invalid',
+            act_result=None,
+            act_cfg={'act_precision': 'fixed'},
+        )
+
+
+@pytest.mark.aie_ir
+def test_auto_precision_skips_low_odd_frac(tmp_path: Path):
+    """The pass skips a tanh input below the odd-form minimum frac 5; the odd-form guard then refuses it by name."""
+    np, hls4ml, keras = _imports()
+    model = _identity_sandwich(np, keras, 'tanh')
+    with pytest.raises(ConfigRefused, match='below the odd-form minimum frac 5'):
+        _write_elu_sandwich(
+            hls4ml,
+            model,
+            tmp_path / 'proj_auto_low',
+            'proj_auto_low',
+            act_result=None,
+            dense0_result='ap_fixed<16,12>',
+        )

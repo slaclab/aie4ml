@@ -1,0 +1,36 @@
+#pragma once
+#include <adf.h>
+#include <aie_api/aie.hpp>
+#include <type_traits>
+#include "parameters.h"
+#include "activation_functions.hh"
+#include "act_select.hh"
+
+using namespace adf;
+
+
+template<typename ConfigT>
+class activation_lut_gather_kernel {
+public:
+  using data_t = typename ConfigT::data_t;
+  using result_t = typename ConfigT::result_t;
+  using ActT = typename act_select<ConfigT::ACT_FN, Act::Q<data_t, ConfigT::ACT_FRAC_IN>,
+                                   Act::lut, ConfigT::ACT_LUT_SIZE>::type;
+  using store_t = typename ActT::store_type;
+  static constexpr int N = ConfigT::ACT_LUT_SIZE;
+  static_assert(ActT::needs_table, "activation_lut_gather_kernel is the table path");
+  static_assert(std::is_same_v<store_t, typename ConfigT::store_t>, "table storage type");
+  static_assert(ActT::entry_frac == ConfigT::ACT_OUT_Q, "Python entry_frac disagrees with Act::");
+  static_assert(std::is_same_v<data_t, result_t>, "the LUT output has the input's storage");
+  static_assert(ConfigT::TILE_ELEMENTS % 16 == 0, "16-lane vectors");
+
+  activation_lut_gather_kernel(store_t (&lut_tab)[N]) : lut_tab_(lut_tab) {}
+  void run(input_buffer<data_t>& in_buf, output_buffer<result_t>& out_buf);
+
+  static void registerKernelClass() {
+    REGISTER_FUNCTION(activation_lut_gather_kernel::run);
+    REGISTER_PARAMETER(lut_tab_);   // param[0]
+  }
+private:
+  store_t (&lut_tab_)[N];
+};

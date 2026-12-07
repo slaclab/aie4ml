@@ -8,6 +8,7 @@ import logging
 
 from ..ir import get_backend_context
 from ..ir.graph import input_tensor_for_role
+from ..op_impls.families.activation import lut_model
 from ..op_impls.families.activation.activation import DEFAULT_DEGREE
 from ..op_impls.families.activation.precision_model import (
     AMAX,
@@ -46,6 +47,19 @@ class ResolveActivationPrecision(AIEPass):
 
             in_tv = input_tensor_for_role(node, 'lhs')
             storage = resolve_exact_storage_dtype(in_tv.precision, namespace='lhs', layer_name=node.name)
+            if str(node.directives.get('method') or '').lower() == 'lut':
+                # The table fixes the output frac (lut_model.entry_frac); the Horner branch below never applies.
+                if fn in lut_model.TABLE_FNS and storage.format in ('int16', 'int32'):
+                    ef = lut_model.entry_frac(storage.format, int(storage.frac), fn)
+                    out_tv = node.outputs[0]
+                    new = dataclasses.replace(out_tv.precision, width=storage.width, frac=ef)
+                    if out_tv.precision != new:
+                        out_tv.precision = new
+                        log.info(
+                            f'activation {node.name}: output precision set to ap_fixed<{storage.width},'
+                            f'{storage.width - ef}> (LUT entry frac {ef})'
+                        )
+                continue
             if storage.format not in ('int16', 'int32'):
                 continue
 

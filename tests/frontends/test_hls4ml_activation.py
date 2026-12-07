@@ -769,6 +769,7 @@ def _write_elu_sandwich(
     fused=False,
     part=None,
     dense0_result='ap_fixed<16,6>',
+    weight=None,
 ):
     """Convert the identity sandwich at the default part (no compile). The caller calls write()."""
     cfg = hls4ml.utils.config_from_keras_model(
@@ -780,6 +781,8 @@ def _write_elu_sandwich(
         results = {'dense0': dense0_result, 'act': act_result, 'dense1': act_result}
     for name, result in results.items():
         cfg['LayerName'][name]['Precision'] = {'result': result}
+        if weight is not None and name.startswith('dense'):
+            cfg['LayerName'][name]['Precision'].update({'weight': weight, 'bias': 'ap_fixed<16,6>'})
     if act_cfg is not None:
         cfg['LayerName']['act'].update(act_cfg)
     if not fused:
@@ -1489,3 +1492,410 @@ def test_auto_precision_skips_low_odd_frac(tmp_path: Path):
             act_result=None,
             dense0_result='ap_fixed<16,12>',
         )
+
+
+# method 'lut' (activation.lut.v1, AIE-ML): a table kernel whose two tables are class parameters
+
+
+def _lut_tables(outdir):
+    """The two lut arrays (LUT_AB, LUT_CD) of the one parameters.h under outdir that holds the activation family."""
+    hits = [p for p in Path(outdir).rglob('parameters.h') if 'ACT_' in p.read_text()]
+    assert len(hits) == 1, hits
+    text = hits[0].read_text()
+    arrays = []
+    for name in ('LUT_AB', 'LUT_CD'):
+        body = re.search(rf'{name}\[[^]]*\] = \{{([^}}]*)\}}', text).group(1)
+        arrays.append([int(v) for v in body.split(',') if v.strip()])
+    return arrays
+
+
+@pytest.mark.aie_ir
+def test_lut_method_params_tanh(tmp_path: Path):
+    """method 'lut' on tanh int16 frac 10: activation.lut.v1 with 4096 entries, out_q 14, shift 0, stack in bank 0,
+    and both tables equal to the lut_model layout of that table."""
+    from aie4ml.op_impls.families.activation import lut_model as lm
+
+    np, hls4ml, keras = _imports()
+    model = _identity_sandwich(np, keras, 'tanh')
+    outdir = tmp_path / 'proj_lut_tanh'
+    aie_model = _write_elu_sandwich(
+        hls4ml, model, outdir, 'proj_lut_tanh', act_result='ap_fixed<16,2>', act_cfg={'method': 'lut'}
+    )
+    aie_model.write()
+    p = _params(outdir)
+    assert p['ACT_METHOD'] == '0'
+    assert p['ACT_LUT_SIZE'] == '4096'
+    assert p['VEC_SIZE'] == '16'
+    assert p['ACT_OUT_Q'] == '14'
+    assert p['ACT_SHIFT'] == '0'
+    assert p['ACT_LUT_STACK_BANK'] == '0'
+    expected = lm.layout(lm.make_table('tanh', 'int16', 10, 4096), 'int16', 128)[0]
+    ab, cd = _lut_tables(outdir)
+    assert len(ab) == len(cd) == 8192
+    assert ab == [int(v) for v in expected]
+    assert cd == [int(v) for v in expected]
+
+
+@pytest.mark.aie_ir
+def test_lut_size_directive(tmp_path: Path):
+    """lut_size 1024 sets the table size the kernel reads."""
+    np, hls4ml, keras = _imports()
+    model = _identity_sandwich(np, keras, 'tanh')
+    outdir = tmp_path / 'proj_lut_1024'
+    aie_model = _write_elu_sandwich(
+        hls4ml,
+        model,
+        outdir,
+        'proj_lut_1024',
+        act_result='ap_fixed<16,2>',
+        act_cfg={'method': 'lut', 'lut_size': 1024},
+    )
+    aie_model.write()
+    assert _params(outdir)['ACT_LUT_SIZE'] == '1024'
+
+
+@pytest.mark.aie_ir
+def test_lut_size_over_cap_is_refused(tmp_path: Path):
+    """A lut_size beyond the bank cap (4096 entries for tanh int16 on AIE-ML) is refused at conversion."""
+    np, hls4ml, keras = _imports()
+    model = _identity_sandwich(np, keras, 'tanh')
+    with pytest.raises(ConfigRefused, match='at most 4096'):
+        _write_elu_sandwich(
+            hls4ml,
+            model,
+            tmp_path / 'proj_lut_over',
+            'proj_lut_over',
+            act_result='ap_fixed<16,2>',
+            act_cfg={'method': 'lut', 'lut_size': 8192},
+        ).write()
+
+
+@pytest.mark.aie_ir
+def test_lut_size_below_min_is_refused(tmp_path: Path):
+    """A lut_size below one vector lookup fetch (16 entries for tanh int16) is refused at conversion."""
+    np, hls4ml, keras = _imports()
+    model = _identity_sandwich(np, keras, 'tanh')
+    with pytest.raises(ConfigRefused, match='at least 16'):
+        _write_elu_sandwich(
+            hls4ml,
+            model,
+            tmp_path / 'proj_lut_below',
+            'proj_lut_below',
+            act_result='ap_fixed<16,2>',
+            act_cfg={'method': 'lut', 'lut_size': 8},
+        ).write()
+
+
+@pytest.mark.aie_ir
+def test_lut_size_not_power_of_two(tmp_path: Path):
+    """lut_size must be a positive power of two."""
+    np, hls4ml, keras = _imports()
+    model = _identity_sandwich(np, keras, 'tanh')
+    with pytest.raises(ValueError, match='positive power of two'):
+        _write_elu_sandwich(
+            hls4ml,
+            model,
+            tmp_path / 'proj_lut_npot',
+            'proj_lut_npot',
+            act_result='ap_fixed<16,2>',
+            act_cfg={'method': 'lut', 'lut_size': 1000},
+        ).write()
+
+
+@pytest.mark.aie_ir
+def test_lut_method_invalid(tmp_path: Path):
+    """method takes 'horner' or 'lut' only."""
+    np, hls4ml, keras = _imports()
+    model = _identity_sandwich(np, keras, 'tanh')
+    with pytest.raises(ValueError, match="method must be 'horner' or 'lut'"):
+        _write_elu_sandwich(
+            hls4ml,
+            model,
+            tmp_path / 'proj_lut_spline',
+            'proj_lut_spline',
+            act_result='ap_fixed<16,2>',
+            act_cfg={'method': 'spline'},
+        ).write()
+
+
+@pytest.mark.aie_ir
+@pytest.mark.parametrize('size', [None, 1024])
+def test_lut_method_params_tanh_aie1(tmp_path: Path, size):
+    """method 'lut' on gen1 (AIE, xcvc1902): activation.lut_gather.v1 writes one LUT_TAB array (no LUT_AB/LUT_CD),
+    with the stack in bank 1; the table equals the lut_model layout of the default (4096) or the pinned size."""
+    from aie4ml.op_impls.families.activation import lut_model as lm
+
+    np, hls4ml, keras = _imports()
+    model = _identity_sandwich(np, keras, 'tanh')
+    project = f'proj_lut_tanh_aie1_{size or "def"}'
+    outdir = tmp_path / project
+    act_cfg = {'method': 'lut'}
+    if size is not None:
+        act_cfg['lut_size'] = size
+    aie_model = _write_elu_sandwich(
+        hls4ml,
+        model,
+        outdir,
+        project,
+        act_result='ap_fixed<16,2>',
+        act_cfg=act_cfg,
+        part=_AIE1_PART,
+        weight=_AIE1_WEIGHT,
+    )
+    aie_model.write()
+    n = size or 4096
+    p = _params(outdir)
+    assert p['ACT_METHOD'] == '0'
+    assert p['ACT_LUT_SIZE'] == str(n)
+    assert p['VEC_SIZE'] == '16'
+    assert p['ACT_OUT_Q'] == '14'
+    assert p['ACT_SHIFT'] == '0'
+    assert p['ACT_LUT_STACK_BANK'] == '1'
+    hits = [q for q in Path(outdir).rglob('parameters.h') if 'ACT_' in q.read_text()]
+    text = hits[0].read_text()
+    assert 'LUT_AB' not in text
+    body = re.search(r'LUT_TAB\[[^]]*\] = \{([^}]*)\}', text).group(1)
+    got = [int(v) for v in body.split(',') if v.strip()]
+    expected = lm.layout(lm.make_table('tanh', 'int16', 10, n), 'int16', None)[0]
+    assert len(got) == n
+    assert got == [int(v) for v in expected]
+
+
+@pytest.mark.aie_ir
+def test_lut_pinned_other_frac_is_refused(tmp_path: Path):
+    """A pinned output other than the table frac (tanh int16 entries are frac 14) is refused, naming that frac."""
+    np, hls4ml, keras = _imports()
+    model = _identity_sandwich(np, keras, 'tanh')
+    with pytest.raises(ConfigRefused, match=r'ap_fixed<16,2> \(frac 14\)'):
+        _write_elu_sandwich(
+            hls4ml,
+            model,
+            tmp_path / 'proj_lut_pinned',
+            'proj_lut_pinned',
+            act_result='ap_fixed<16,6>',
+            act_cfg={'method': 'lut'},
+        ).write()
+
+
+@pytest.mark.aie_ir
+@pytest.mark.parametrize('fn,q', [('tanh', 14), ('gelu', 10)])
+def test_lut_auto_precision(tmp_path: Path, fn, q):
+    """An 'auto' output takes the table's frac: tanh int16 at frac 14 (entries), gelu at its input frac 10."""
+    np, hls4ml, keras = _imports()
+    model = _identity_sandwich(np, keras, fn)
+    outdir = tmp_path / f'proj_lut_auto_{fn}'
+    aie_model = _write_elu_sandwich(
+        hls4ml, model, outdir, f'proj_lut_auto_{fn}', act_result=None, act_cfg={'method': 'lut'}
+    )
+    aie_model.write()
+    p = _params(outdir)
+    assert p['ACT_OUT_Q'] == str(q)
+    assert p['ACT_METHOD'] == '0'
+
+
+@pytest.mark.aie_ir
+def test_lut_is_not_fused(tmp_path: Path):
+    """A lut activation after a Dense stays a standalone table kernel even when fusion is allowed."""
+    np, hls4ml, keras = _imports()
+    model = _identity_sandwich(np, keras, 'tanh')
+    outdir = tmp_path / 'proj_lut_fused'
+    aie_model = _write_elu_sandwich(
+        hls4ml,
+        model,
+        outdir,
+        'proj_lut_fused',
+        act_result='ap_fixed<16,2>',
+        act_cfg={'method': 'lut'},
+        fused=True,
+    )
+    aie_model.write()
+    assert _params(outdir)['ACT_LUT_SIZE'] == '4096'
+
+
+def _lut_identity_check(
+    np,
+    hls4ml,
+    keras,
+    outdir,
+    project,
+    fn,
+    act_result,
+    *,
+    label='',
+    simulator='x86',
+    part=None,
+    weight=None,
+    bank=(16384, 128),
+):
+    """Identity sandwich with a lut activation, against lut_model.model at the default size (exact), with a control
+    at half that size that must differ."""
+    from aie4ml.op_impls.families.activation import lut_model as lm
+
+    codes = np.arange(-32768, 32768, dtype=np.int64)
+    model = _identity_sandwich(np, keras, fn)
+    y = _identity_sandwich_predict(
+        hls4ml,
+        np,
+        model,
+        outdir,
+        project,
+        16,
+        part=part,
+        weight=weight,
+        simulator=simulator,
+        act_result=act_result,
+        act_cfg={'method': 'lut'},
+    )
+    size = lm.default_size(fn, 'int16', 10, *bank)
+    golden = lm.model(fn, 'int16', 10, size, codes)
+    neg = lm.model(fn, 'int16', 10, size // 2, codes)
+    n_mismatch = int(np.count_nonzero(y != golden))
+    max_delta = int(np.max(np.abs(y - golden)))
+    negctl = int(np.count_nonzero(y != neg))
+    print(f'{label}LUT {fn} int16 s{size}: n_mismatch={n_mismatch} max_delta={max_delta} negctl_mismatch={negctl}')
+    assert _exact(y, golden)
+    assert negctl > 0
+
+
+@pytest.mark.aie_ir
+@pytest.mark.requires_vitis
+@pytest.mark.parametrize(
+    'fn,act_result',
+    [('tanh', 'ap_fixed<16,2>'), ('sigmoid', 'ap_fixed<16,2>'), ('gelu', 'ap_fixed<16,6>'), ('elu', 'ap_fixed<16,6>')],
+)
+def test_aie_x86_lut_identity(tmp_path: Path, fn, act_result):
+    """The lut kernel on x86sim is bit-exact to lut_model at int16 frac 10, every table function."""
+    _require_vitis()
+    np, hls4ml, keras = _imports()
+    name = f'proj_lut_id_{fn}'
+    _lut_identity_check(np, hls4ml, keras, tmp_path / name, name, fn, act_result)
+
+
+@pytest.mark.aie_ir
+@pytest.mark.requires_vitis
+def test_aie_x86_lut_int32_tanh(tmp_path: Path):
+    """The int32 lut kernel (tanh at frac 16) on x86sim is bit-exact to lut_model."""
+    from aie4ml.op_impls.families.activation import lut_model as lm
+
+    _require_vitis()
+    np, hls4ml, keras = _imports()
+    x = np.arange(-32768, 32768, dtype=np.int64) * 64
+    model = _int32_widening_model(np, keras, 'tanh', 16, 1.0)
+    y = _int32_widening_predict(
+        hls4ml,
+        np,
+        model,
+        tmp_path / 'proj_lut_i32_tanh',
+        'proj_lut_i32_tanh',
+        16,
+        act_result='ap_fixed<32,2>',
+        act_cfg={'method': 'lut'},
+    )
+    golden = lm.model('tanh', 'int32', 16, 2048, x)
+    neg = lm.model('tanh', 'int32', 16, 1024, x)
+    n_mismatch = int(np.count_nonzero(y != golden))
+    max_delta = int(np.max(np.abs(y - golden)))
+    negctl = int(np.count_nonzero(y != neg))
+    print(f'LUT tanh int32 s2048: n_mismatch={n_mismatch} max_delta={max_delta} negctl_mismatch={negctl}')
+    assert _exact(y, golden)
+    assert negctl > 0
+
+
+@pytest.mark.aie_ir
+@pytest.mark.requires_vitis
+def test_aie_aiesim_lut_identity_tanh(tmp_path: Path):
+    """The lut kernel on the AIE-ML simulator is bit-exact to lut_model at tanh int16 frac 10."""
+    _require_vitis()
+    np, hls4ml, keras = _imports()
+    _lut_identity_check(
+        np,
+        hls4ml,
+        keras,
+        tmp_path / 'proj_lut_sim_tanh',
+        'proj_lut_sim_tanh',
+        'tanh',
+        'ap_fixed<16,2>',
+        label='AIESIM ',
+        simulator='aie',
+    )
+
+
+@pytest.mark.aie_ir
+@pytest.mark.requires_vitis
+@pytest.mark.parametrize(
+    'fn,act_result',
+    [('tanh', 'ap_fixed<16,2>'), ('sigmoid', 'ap_fixed<16,2>'), ('gelu', 'ap_fixed<16,6>'), ('elu', 'ap_fixed<16,6>')],
+)
+def test_aie1_x86_lut_identity(tmp_path: Path, fn, act_result):
+    """The gen1 gather kernel on x86sim is bit-exact to lut_model at int16 frac 10, every table function."""
+    _require_vitis()
+    np, hls4ml, keras = _imports()
+    name = f'proj_aie1_lut_id_{fn}'
+    _lut_identity_check(
+        np,
+        hls4ml,
+        keras,
+        tmp_path / name,
+        name,
+        fn,
+        act_result,
+        part=_AIE1_PART,
+        weight=_AIE1_WEIGHT,
+        bank=(8192, None),
+        label='AIE1 ',
+    )
+
+
+@pytest.mark.aie_ir
+@pytest.mark.requires_vitis
+def test_aie1_x86_lut_int32_tanh(tmp_path: Path):
+    """The gen1 int32 gather kernel (tanh at frac 16) on x86sim is bit-exact to lut_model."""
+    from aie4ml.op_impls.families.activation import lut_model as lm
+
+    _require_vitis()
+    np, hls4ml, keras = _imports()
+    x = np.arange(-32768, 32768, dtype=np.int64) * 64
+    model = _int32_widening_model(np, keras, 'tanh', 16, 1.0)
+    y = _int32_widening_predict(
+        hls4ml,
+        np,
+        model,
+        tmp_path / 'proj_aie1_lut_i32_tanh',
+        'proj_aie1_lut_i32_tanh',
+        16,
+        part=_AIE1_PART,
+        weight=_AIE1_WEIGHT,
+        act_result='ap_fixed<32,2>',
+        act_cfg={'method': 'lut'},
+    )
+    size = lm.default_size('tanh', 'int32', 16, 8192, None)
+    golden = lm.model('tanh', 'int32', 16, size, x)
+    neg = lm.model('tanh', 'int32', 16, size // 2, x)
+    n_mismatch = int(np.count_nonzero(y != golden))
+    max_delta = int(np.max(np.abs(y - golden)))
+    negctl = int(np.count_nonzero(y != neg))
+    print(f'AIE1 LUT tanh int32 s{size}: n_mismatch={n_mismatch} max_delta={max_delta} negctl_mismatch={negctl}')
+    assert _exact(y, golden)
+    assert negctl > 0
+
+
+@pytest.mark.aie_ir
+@pytest.mark.requires_vitis
+def test_aie1_aiesim_lut_identity_tanh(tmp_path: Path):
+    """The gen1 gather kernel on the AIE simulator is bit-exact to lut_model at tanh int16 frac 10."""
+    _require_vitis()
+    np, hls4ml, keras = _imports()
+    _lut_identity_check(
+        np,
+        hls4ml,
+        keras,
+        tmp_path / 'proj_aie1_lut_sim_tanh',
+        'proj_aie1_lut_sim_tanh',
+        'tanh',
+        'ap_fixed<16,2>',
+        label='AIE1 AIESIM ',
+        simulator='aie',
+        part=_AIE1_PART,
+        weight=_AIE1_WEIGHT,
+        bank=(8192, None),
+    )

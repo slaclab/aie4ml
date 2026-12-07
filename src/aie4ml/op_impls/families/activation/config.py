@@ -14,6 +14,8 @@ class ActivationFlags:
     method: int
     #: Horner polynomial degree (table-free methods only).
     degree: int
+    #: Table entries per array of the lut method (0 for the table-free methods).
+    lut_size: int = 0
 
 
 @dataclass(frozen=True)
@@ -30,3 +32,7 @@ class ActivationConfig:
     #: The producer staging this activation adopts for both ports, or None for its own layout.
     adopted_staging: Optional[Tuple[Dict[str, Any], ...]] = None
     microtile: Optional[MicrotileShape] = None
+    #: The two lut arrays (each 2 * lut_size entries, stored bit patterns), or None for the Horner variant.
+    lut_tables: Optional[Tuple[Tuple[int, ...], ...]] = None
+    #: The bank of the kernel's stack when the lut tables take the other banks, or None for the default.
+    lut_stack_bank: Optional[int] = None

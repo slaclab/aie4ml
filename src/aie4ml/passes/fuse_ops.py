@@ -78,6 +78,8 @@ class FuseOps(AIEPass):
         precision the fusion removes; only where that precision is the Horner input storage on both sides."""
         if activation not in HORNER_FUSABLE:  # softmax and the rest stay standalone
             return False
+        if str(node.directives.get('method') or '').lower() == 'lut':  # a table activation stays a kernel of its own
+            return False
         if node.directives.get('fuse_activation') is False or not fuses(producer, 'activation'):
             return False
         if 'fused_pool' in producer.attributes or 'fused_residual' in producer.attributes:

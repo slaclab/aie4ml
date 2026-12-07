@@ -7,7 +7,7 @@ from typing import ClassVar
 
 from ....errors import ConfigRefused
 from ....ir.graph import OpNode, input_tensor_for_role
-from ...base import PING_PONG_BANKS, BufferLocation, OpImplVariant, row_flow
+from ...base import PING_PONG_BANKS, STACK_BANK, STACK_BANK_RESERVED_BYTES, BufferLocation, OpImplVariant, row_flow
 from ...common_types import PortBinding, PortMap, kernel_endpoints
 from ...registry import register_variant
 from ...utils import (
@@ -23,6 +23,7 @@ from ...utils.io import view_perm, view_shape
 from ...utils.precision import infer_accumulator_tag, resolve_exact_storage_dtype
 from ...utils.tensor_view import microtile_from_staging
 from ..elementwise.common import elementwise_vec_size
+from . import lut_model
 from .config import ActivationConfig, ActivationFlags
 from .precision_model import (
     ODD_FORM,
@@ -138,6 +139,52 @@ def _adopted_contract(node: OpNode, input_contracts, max_elements: int):
     return contract
 
 
+def _tile_views(node, device, directives, input_contracts, in_tensor, out_tensor, elem_bytes, vec_size, bank_bytes):
+    """The split and the views of one elementwise activation: (cas_num, staging_contract, io_views, adopted).
+
+    `bank_bytes` is the budget one tile may use; the caller subtracts whatever else the tile keeps in its bank."""
+    parallel_cfg = dict(directives.get('parallelism') or {})
+    shape = tuple(int(x) for x in view_shape(node, in_tensor, 'inputs'))
+    adopted = _adopted_contract(node, input_contracts, bank_bytes // elem_bytes)
+    max_rows = max(1, int(device.rows) - int(device.row_start))
+    microtile_override = None
+    perm = view_perm(node, in_tensor, 'inputs')
+    if perm is not None and int(perm[-1]) != len(perm) - 1 and in_tensor.name in input_contracts:
+        microtile_override = microtile_from_staging(input_contracts[in_tensor.name].port_staging[0])
+
+    if adopted is not None:
+        cas_num, staging_contract = len(adopted.port_staging), adopted.contract
+        io_views = {in_tensor.name: adopted.view, out_tensor.name: adopted.view}
+    else:
+        raw_inner, outer_prefix, last_outer = extract_inner_outer(shape)
+        staging_contract = 'inner'
+        full_inner = align_up(raw_inner, vec_size)
+        cas_num, tile_inner = find_tile_split(
+            partition_size=full_inner,
+            max_rows=max_rows,
+            bank_bytes=bank_bytes,
+            tile_bytes_fn=lambda ti: outer_prefix * last_outer * ti * elem_bytes,
+            parallel_cfg=parallel_cfg,
+            input_contracts=input_contracts,
+            primary_tensor_name=in_tensor.name,
+            contract='inner',
+            require_match=microtile_override is None,
+        )
+        io_views = build_io_views(
+            node,
+            [in_tensor],
+            [out_tensor],
+            full_inner=full_inner,
+            full_outer=last_outer,
+            tile_inner=tile_inner,
+            tile_outer=last_outer,
+            tile_inner_raw=ceildiv(raw_inner, cas_num),
+            tile_outer_raw=last_outer,
+            microtile=microtile_override,
+        )
+    return cas_num, staging_contract, io_views, adopted
+
+
 @register_variant
 class ActivationHornerOpImplVariant(OpImplVariant):
     """Act::<Fn><Q<T,FRAC>, Act::horner, DEGREE> (act_horner.hh): table-free, so it needs no
@@ -152,7 +199,7 @@ class ActivationHornerOpImplVariant(OpImplVariant):
     param_template = 'activation'
     plevel = 10
     supported_directives: ClassVar[frozenset] = frozenset(
-        {'parallelism', 'horner_degree', 'fuse_activation', 'act_precision'}
+        {'parallelism', 'horner_degree', 'fuse_activation', 'act_precision', 'method'}
     )
 
     def matches(self, node: OpNode, device, directives) -> bool:
@@ -165,8 +212,6 @@ class ActivationHornerOpImplVariant(OpImplVariant):
         return True
 
     def resolve(self, node: OpNode, device, directives, input_contracts) -> ActivationConfig:
-        parallel_cfg = dict(directives.get('parallelism') or {})
-
         in_tensor = input_tensor_for_role(node, 'lhs')
         out_tensor = node.outputs[0]
 
@@ -182,45 +227,10 @@ class ActivationHornerOpImplVariant(OpImplVariant):
         # make_index, aie::vector<int32,16>) is fixed at 16 lanes; that is the later LUT variant's.
         vec_size = elementwise_vec_size(precision['lhs'], device)
 
-        shape = tuple(int(x) for x in view_shape(node, in_tensor, 'inputs'))
         bank_bytes = int(device.bank_mem_bytes)
-        adopted = _adopted_contract(node, input_contracts, bank_bytes // elem_bytes)
-        max_rows = max(1, int(device.rows) - int(device.row_start))
-        microtile_override = None
-        perm = view_perm(node, in_tensor, 'inputs')
-        if perm is not None and int(perm[-1]) != len(perm) - 1 and in_tensor.name in input_contracts:
-            microtile_override = microtile_from_staging(input_contracts[in_tensor.name].port_staging[0])
-
-        if adopted is not None:
-            cas_num, staging_contract = len(adopted.port_staging), adopted.contract
-            io_views = {in_tensor.name: adopted.view, out_tensor.name: adopted.view}
-        else:
-            raw_inner, outer_prefix, last_outer = extract_inner_outer(shape)
-            staging_contract = 'inner'
-            full_inner = align_up(raw_inner, vec_size)
-            cas_num, tile_inner = find_tile_split(
-                partition_size=full_inner,
-                max_rows=max_rows,
-                bank_bytes=bank_bytes,
-                tile_bytes_fn=lambda ti: outer_prefix * last_outer * ti * elem_bytes,
-                parallel_cfg=parallel_cfg,
-                input_contracts=input_contracts,
-                primary_tensor_name=in_tensor.name,
-                contract='inner',
-                require_match=microtile_override is None,
-            )
-            io_views = build_io_views(
-                node,
-                [in_tensor],
-                [out_tensor],
-                full_inner=full_inner,
-                full_outer=last_outer,
-                tile_inner=tile_inner,
-                tile_outer=last_outer,
-                tile_inner_raw=ceildiv(raw_inner, cas_num),
-                tile_outer_raw=last_outer,
-                microtile=microtile_override,
-            )
+        cas_num, staging_contract, io_views, adopted = _tile_views(
+            node, device, directives, input_contracts, in_tensor, out_tensor, elem_bytes, vec_size, bank_bytes
+        )
 
         activation = str(node.metadata.get('activation', '')).lower()
 
@@ -293,4 +303,142 @@ class ActivationHornerOpImplVariant(OpImplVariant):
         return PortMap(
             inputs={in_tensor.name: PortBinding('in1', n, endpoints=kernel_endpoints(n, 'in[0]'))},
             outputs={node.outputs[0].name: PortBinding('out1', n, endpoints=kernel_endpoints(n, 'out[0]'))},
+        )
+
+
+@register_variant
+class ActivationLutOpImplVariant(ActivationHornerOpImplVariant):
+    """Act::<Fn><Q<T,FRAC>, Act::lut, SIZE> on AIE-ML: a standalone table kernel (activation_lut.cpp). The two
+    tables are class parameters, each in its own bank; the kernel's stack moves to bank 0, so the output tile
+    gives up the stack reservation. The output precision is fixed by the table (shift 0)."""
+
+    variant_id = 'activation.lut.v1'
+    op_type = 'activation'
+    kernel_transposes_microtile = True
+    graph_header = 'activation_lut_graph.h'
+    graph_name = 'activation_lut_graph'
+    param_template = 'activation_lut'
+    plevel = 10
+    supported_directives: ClassVar[frozenset] = frozenset(
+        {'parallelism', 'fuse_activation', 'act_precision', 'method', 'lut_size'}
+    )
+
+    def matches(self, node: OpNode, device, directives) -> bool:
+        if device.generation != 'AIE-ML':
+            return False
+        return str(directives.get('method') or '').lower() == 'lut'
+
+    def resolve(self, node: OpNode, device, directives, input_contracts) -> ActivationConfig:
+        return self._resolve_lut(
+            node,
+            device,
+            directives,
+            input_contracts,
+            tile_budget=int(device.bank_mem_bytes) - STACK_BANK_RESERVED_BYTES,
+            stack_bank=PING_PONG_BANKS[0],
+        )
+
+    def _resolve_lut(
+        self, node: OpNode, device, directives, input_contracts, *, tile_budget: int, stack_bank: int
+    ) -> ActivationConfig:
+        generation = device.generation
+
+        activation = str(node.metadata.get('activation', '')).lower()
+        if activation not in lut_model.TABLE_FNS:
+            raise ConfigRefused(
+                f"{node.name}: method 'lut' supports {', '.join(lut_model.TABLE_FNS)}, not {activation!r}"
+            )
+
+        in_tensor = input_tensor_for_role(node, 'lhs')
+        out_tensor = node.outputs[0]
+        precision = {
+            'lhs': resolve_exact_storage_dtype(in_tensor.precision, namespace='lhs', layer_name=node.name),
+            'output': resolve_exact_storage_dtype(out_tensor.precision, namespace='output', layer_name=node.name),
+        }
+        check_act_format(node.name, precision['lhs'].format, generation)
+
+        dtype, frac_in, width = precision['lhs'].format, int(precision['lhs'].frac), int(precision['lhs'].width)
+        ef = lut_model.entry_frac(dtype, frac_in, activation)
+        out_width, out_frac = int(precision['output'].width), int(precision['output'].frac)
+        if out_width != width or out_frac != ef:
+            raise ConfigRefused(
+                f'{node.name}: the LUT output is fixed at ap_fixed<{width},{width - ef}> (frac {ef}); '
+                "set that precision or leave it 'auto'"
+            )
+
+        bank_bytes = int(device.bank_mem_bytes)
+        lookup_bank_bits = device.lookup_bank_bits
+        size = directives.get('lut_size')
+        if size is None:
+            size = lut_model.default_size(activation, dtype, frac_in, bank_bytes, lookup_bank_bits)
+        size = int(size)
+        cap = lut_model.max_size(activation, dtype, frac_in, bank_bytes, lookup_bank_bits)
+        lo = lut_model.min_size(activation, dtype)
+        if size > cap:
+            raise ConfigRefused(
+                f'{node.name}: lut_size {size} exceeds the cap: at most {cap} for {activation} {dtype} '
+                f'frac {frac_in} on {generation}'
+            )
+        if size < lo:
+            raise ConfigRefused(
+                f'{node.name}: lut_size {size} is below the minimum: at least {lo} for {activation} {dtype}'
+            )
+
+        table = lut_model.make_table(activation, dtype, frac_in, size)
+
+        elem_bytes = max(1, width // 8)
+        vec_size = 16
+        cas_num, staging_contract, io_views, adopted = _tile_views(
+            node, device, directives, input_contracts, in_tensor, out_tensor, elem_bytes, vec_size, tile_budget
+        )
+
+        flags = ActivationFlags(fn=ACT_FN_IDS[activation], method=0, degree=0, lut_size=size)
+        return ActivationConfig(
+            precision=precision,
+            parallelism=ParallelismConfig(cas_num=int(cas_num), contract=staging_contract),
+            vec_size=vec_size,
+            io_views=io_views,
+            alternating_horizontal=device.alternating_horizontal,
+            flags=flags,
+            shift=0,
+            out_q=ef,
+            accumulator_tag=infer_accumulator_tag(device, precision['lhs'], precision['lhs']),
+            adopted_staging=None if adopted is None else adopted.port_staging,
+            microtile=io_views[in_tensor.name].microtile,
+            lut_tables=tuple(tuple(int(v) for v in arr) for arr in lut_model.layout(table, dtype, lookup_bank_bits)),
+            lut_stack_bank=stack_bank,
+        )
+
+    def validate_config(self, node: OpNode, config: ActivationConfig, _device) -> None:
+        elements = int(math.prod(config.io_views[input_tensor_for_role(node, 'lhs').name].tile))
+        if elements % int(config.vec_size):
+            raise ConfigRefused(
+                f'{node.name}: a tile of {elements} elements is not whole {config.vec_size}-element vectors, which '
+                'the activation kernel steps through.'
+            )
+
+
+@register_variant
+class ActivationLutGatherOpImplVariant(ActivationLutOpImplVariant):
+    """On AIE (gen1), a standalone table kernel (activation_lut_gather.cpp) that gathers each lane from one plain
+    table. The table is a class parameter in bank 2; the stack stays in bank 1, so the tile keeps the whole I/O
+    bank."""
+
+    variant_id = 'activation.lut_gather.v1'
+    graph_header = 'activation_lut_gather_graph.h'
+    graph_name = 'activation_lut_gather_graph'
+
+    def matches(self, node: OpNode, device, directives) -> bool:
+        if device.generation != 'AIE':
+            return False
+        return str(directives.get('method') or '').lower() == 'lut'
+
+    def resolve(self, node: OpNode, device, directives, input_contracts) -> ActivationConfig:
+        return self._resolve_lut(
+            node,
+            device,
+            directives,
+            input_contracts,
+            tile_budget=int(device.bank_mem_bytes),
+            stack_bank=STACK_BANK,
         )

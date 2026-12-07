@@ -1,0 +1,35 @@
+{% set P = L.op_impl.parameters %}
+{% from 'variants/placement.jinja' import buffer_locations %}
+struct {{L.struct_name}} {
+  using data_t = {{P.precision.lhs.c_type}};
+  using result_t = {{P.precision.output.c_type}};
+  using acc_scalar_t = {{P.accumulator_tag}};
+  using store_t = {{ 'uint16_t' if P.precision.lhs.width == 16 else 'uint32_t' }};
+  static constexpr int ACT_SHIFT = {{P.shift}};
+  static constexpr int ACT_OUT_Q = {{P.out_q}};
+  static constexpr int CAS_NUM = {{P.parallelism.cas_num}};
+  static constexpr int CAS_LENGTH = {{P.parallelism.cas_length}};
+  static constexpr int VEC_SIZE = {{P.vec_size}};
+  static constexpr int TILE_ELEMENTS = {{P.tile_elements}};
+{{ buffer_locations('IN1_BUFFER_LOCATIONS', P.buffer_locations | selectattr('port_group', 'equalto', 'in1') | list) }}
+{{ buffer_locations('OUT1_BUFFER_LOCATIONS', P.buffer_locations | selectattr('port_group', 'equalto', 'out1') | list) }}
+  static constexpr int  MICROTILE_OUTER = {{ P.microtile.outer if P.microtile else 0 }};
+  static constexpr int  MICROTILE_INNER = {{ P.microtile.inner if P.microtile else 0 }};
+  // Act:: vocabulary (activation_functions.hh): fn/method are plain ints, not enum class --
+  // an enum class template parameter breaks aiecompiler's tracing of REGISTER_PARAMETER there.
+  // act_select<ACT_FN, ...> in activation_lut.h does the Act::<FnName> dispatch these ints drive.
+  static constexpr int ACT_FN = {{ P.flags.fn }};
+  static constexpr int ACT_METHOD = {{ P.flags.method }};
+  static constexpr int ACT_LUT_SIZE = {{P.flags.lut_size}};
+  static constexpr int ACT_LUT_STACK_BANK = {{P.lut_stack_bank}};
+  static constexpr int ACT_FRAC_IN = {{ P.precision.lhs.frac }};
+  static constexpr int ACT_FRAC_OUT = {{ P.precision.output.frac }};
+{% if P.lut_tables | length == 1 %}
+  inline static constexpr store_t LUT_TAB[ACT_LUT_SIZE] = { {%- for v in P.lut_tables[0] -%}{{ v }}{{ ", " if not loop.last }}{%- endfor -%} };
+{% else %}
+  inline static constexpr store_t LUT_AB[2 * ACT_LUT_SIZE] = { {%- for v in P.lut_tables[0] -%}{{ v }}{{ ", " if not loop.last }}{%- endfor -%} };
+  inline static constexpr store_t LUT_CD[2 * ACT_LUT_SIZE] = { {%- for v in P.lut_tables[1] -%}{{ v }}{{ ", " if not loop.last }}{%- endfor -%} };
+{% endif %}
+  static constexpr int col_placement = {{L.placement.col}};
+  static constexpr int row_placement = {{L.placement.row}};
+};

@@ -126,11 +126,11 @@ def test_horner_params_degree_above_table_is_config_refused():
 @pytest.mark.parametrize('dtype', ['int8', 'uint8', 'uint16', 'uint32', 'bfloat16', 'float32', 'int4'])
 @pytest.mark.parametrize('generation', ['AIE', 'AIE-ML'])
 def test_check_act_format_refuses_unsupported(dtype, generation):
-    """int16 and int32 are activation input formats on either generation; int8 only on AIE (through the int16 kernels)."""
+    """int16 and int32 are activation input formats on either generation; int8 on both too, through the int16 kernels."""
     from aie4ml.errors import ConfigRefused
     from aie4ml.op_impls.families.activation.activation import check_act_format
 
-    if dtype == 'int8' and generation == 'AIE':
+    if dtype == 'int8':
         for method in ('horner', 'lut'):
             check_act_format('act', dtype, generation, method)
         return

@@ -51,7 +51,7 @@ DEFAULT_DEGREE = 7
 #: else is refused with ConfigRefused in resolve() (check_act_format), naming the supported formats.
 ACT_FORMATS = {
     'AIE': {'int16': ('horner', 'lut'), 'int32': ('horner', 'lut'), 'int8': ('horner', 'lut')},
-    'AIE-ML': {'int16': ('horner', 'lut'), 'int32': ('horner', 'lut')},
+    'AIE-ML': {'int16': ('horner', 'lut'), 'int32': ('horner', 'lut'), 'int8': ('horner', 'lut')},
 }
 
 

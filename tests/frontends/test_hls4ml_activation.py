@@ -1265,26 +1265,6 @@ def test_degree_above_table_is_refused(tmp_path: Path):
 
 
 @pytest.mark.aie_ir
-@pytest.mark.skip(
-    reason='NotImplementedError: dense1_aie: unsupported int8 x int16 precision mix; '
-    'its accumulator output shift may be negative, which the current kernels do not support.'
-)
-def test_int8_input_is_refused_by_format(tmp_path: Path):
-    """An int8 activation input is refused by format, naming the supported formats."""
-    np, hls4ml, keras = _imports()
-    model = _identity_sandwich(np, keras, 'tanh')
-    with pytest.raises(ConfigRefused, match="activation input format 'int8' is not supported"):
-        _write_elu_sandwich(
-            hls4ml,
-            model,
-            tmp_path / 'proj_int8',
-            'proj_int8',
-            dense0_result='ap_fixed<8,3>',
-            act_result='ap_fixed<8,3>',
-        )
-
-
-@pytest.mark.aie_ir
 def test_odd_form_low_frac_is_refused_fused(tmp_path: Path):
     """The odd-form refusal also holds when tanh is fused into the Dense."""
     np, hls4ml, keras = _imports()

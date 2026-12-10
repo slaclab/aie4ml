@@ -19,7 +19,14 @@ void activation_kernel<ConfigT>::run(
   for (int i = 0; i < iters; ++i)
     chess_prepare_for_pipelining
   {
-    aie::vector<data_t, VEC> x = aie::load_v<VEC>(in_ptr);
+    aie::vector<act_t, VEC> x;
+    if constexpr (wide) {
+      // int8: widen to the int16 code at frac + 8 (code << 8); the narrow below rounds in the kernel's mode
+      aie::vector<data_t, VEC> x8 = aie::load_v<VEC>(in_ptr);
+      x = aie::to_vector<int16>(aie::from_vector<acc_scalar_t>(x8.unpack(), 8), 0);
+    } else {
+      x = aie::load_v<VEC>(in_ptr);
+    }
     in_ptr += VEC;
     auto y = Act::apply<ActT>(x);
     auto acc = aie::from_vector<acc_scalar_t>(y);

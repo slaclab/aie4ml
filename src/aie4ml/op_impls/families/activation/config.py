@@ -36,3 +36,5 @@ class ActivationConfig:
     lut_tables: Optional[Tuple[Tuple[int, ...], ...]] = None
     #: The bank of the kernel's stack when the lut tables take the other banks, or None for the default.
     lut_stack_bank: Optional[int] = None
+    #: True when an int8 tensor runs through the int16 table kernel (widen in, narrow out; lut method on AIE only).
+    wide: bool = False

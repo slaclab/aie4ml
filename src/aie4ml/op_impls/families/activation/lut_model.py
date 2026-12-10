@@ -139,6 +139,16 @@ def max_size(fn, dtype, frac, bank_bytes, lookup_bank_bits):
     return int(min(bankable, addressable, by_shift))
 
 
+def max_frac(fn, dtype):
+    """Highest input frac a residual table (gelu, elu) can take, or None when there is no such limit.
+
+    The residual output is max(x, 0) + table(x) at the input's own frac, so the type must hold max(x, 0) up to the
+    function's range: RANGE << frac <= 2^(width - 1) (the static_assert in Act::Residual_Lut)."""
+    if fn not in RESIDUAL:
+        return None
+    return WIDTH[dtype] - 1 - int(math.log2(RANGE[fn]))
+
+
 def min_size(fn, dtype):
     """Smallest table size that one vector lookup fetch can read and that still covers the index span."""
     return max(-(-MIN_TABLE_BYTES // STORE_BYTES[dtype]), index_span(fn))
@@ -168,3 +178,24 @@ def model(fn, dtype, frac, size, codes):
         if out.min() < -lim or out.max() > lim - 1:
             raise ValueError(f'{fn}/{dtype}: residual sum leaves int{WIDTH[dtype]}')
     return out
+
+
+#: An int8 activation runs through the int16 table kernel: the code is widened by this many bits
+#: (frac + WIDEN_BITS at int16) and the int16 result is narrowed back by the same amount.
+WIDEN_BITS = 8
+
+
+def wide_entry_frac(fn, frac):
+    """Fractional bits of the int8 output of an int8 activation computed through the int16 table."""
+    return entry_frac('int16', frac + WIDEN_BITS, fn) - WIDEN_BITS
+
+
+def model_wide(fn, frac, size, codes):
+    """Integer path of an int8 activation: widen to int16, int16 table lookup, one rounding saturating narrow.
+
+    The narrow adds half an int8 LSB and floors, then saturates to int8.
+    """
+    codes = np.asarray(codes, dtype=np.int64)
+    wide = model(fn, 'int16', frac + WIDEN_BITS, size, codes << WIDEN_BITS)
+    narrow = (wide + (1 << (WIDEN_BITS - 1))) >> WIDEN_BITS
+    return np.clip(narrow, -128, 127)

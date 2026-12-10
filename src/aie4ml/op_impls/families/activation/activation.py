@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import logging
 import math
 from dataclasses import dataclass
 from typing import ClassVar
@@ -35,6 +36,8 @@ from .precision_model import (
 )
 from .resolver import ACT_FN_IDS
 
+log = logging.getLogger(__name__)
+
 #: activation_functions.hh: Act::horner (the only table-free, non-identity method).
 METHOD_HORNER = 1
 #: A guess, not a guarantee: resolve() clamps this down to precision_model.max_degree_for's
@@ -47,18 +50,27 @@ DEFAULT_DEGREE = 7
 #: Input formats the activation family accepts, per generation (key = device.generation). Anything
 #: else is refused with ConfigRefused in resolve() (check_act_format), naming the supported formats.
 ACT_FORMATS = {
-    'AIE': {'int16': 'horner', 'int32': 'horner'},
-    'AIE-ML': {'int16': 'horner', 'int32': 'horner'},
+    'AIE': {'int16': ('horner', 'lut'), 'int32': ('horner', 'lut'), 'int8': ('horner', 'lut')},
+    'AIE-ML': {'int16': ('horner', 'lut'), 'int32': ('horner', 'lut')},
 }
 
 
-def check_act_format(name: str, fmt: str, generation: str) -> None:
-    """Refuse an activation input format outside ACT_FORMATS[generation]."""
-    if fmt not in ACT_FORMATS[generation]:
+def check_act_format(name: str, fmt: str, generation: str, method: str = 'horner') -> None:
+    """Refuse an activation input format that `method` does not support on `generation`."""
+    supported = sorted(f for f, methods in ACT_FORMATS[generation].items() if method in methods)
+    if fmt not in supported:
         raise ConfigRefused(
-            f'{name}: activation input format {fmt!r} is not supported on {generation}; '
-            f'supported: {", ".join(sorted(ACT_FORMATS[generation]))} (horner)'
+            f'{name}: activation input format {fmt!r} is not supported on {generation} with method {method!r}; '
+            f'supported: {", ".join(supported)} ({method})'
         )
+
+
+@dataclass(frozen=True)
+class WideStorage:
+    """The int16 view of an int8 tensor's storage that the Horner core works in (format and frac only)."""
+
+    format: str
+    frac: int
 
 
 @dataclass(frozen=True)
@@ -74,6 +86,11 @@ class HornerParams:
 def horner_params(name: str, activation: str, in_storage, out_storage, requested_degree) -> HornerParams:
     """Degree, out_q and output shift of a Horner `activation` reading `in_storage` and writing `out_storage`."""
     dtype_str, frac_in = in_storage.format, int(in_storage.frac)
+    if dtype_str not in ('int16', 'int32'):
+        raise ConfigRefused(
+            f'{name}: a horner activation reading {dtype_str} rows is not supported here (a standalone int8 '
+            'activation on AIE runs through the int16 kernel instead)'
+        )
     cap = max_degree_for(activation, dtype_str, frac_in)
     if requested_degree is not None and int(requested_degree) > cap:
         raise ConfigRefused(
@@ -219,13 +236,17 @@ class ActivationHornerOpImplVariant(OpImplVariant):
             'lhs': resolve_exact_storage_dtype(in_tensor.precision, namespace='lhs', layer_name=node.name),
             'output': resolve_exact_storage_dtype(out_tensor.precision, namespace='output', layer_name=node.name),
         }
-        check_act_format(node.name, precision['lhs'].format, device.generation)
+        check_act_format(node.name, precision['lhs'].format, device.generation, 'horner')
+        # An int8 tensor runs through the int16 Horner core (widen by WIDEN_BITS in, narrow by the output shift,
+        # which already rounds in the kernel's mode): the polynomial belongs to int16 at frac + WIDEN_BITS.
+        wide = precision['lhs'].format == 'int8'
+        core_in = WideStorage('int16', int(precision['lhs'].frac) + lut_model.WIDEN_BITS) if wide else precision['lhs']
         elem_bytes = max(1, precision['lhs'].width // 8)
         # Device-native width (aie4ml's elementwise convention): int16 -> 32 lanes, int32 -> 16 on
         # AIE-ML; half that on AIE. The Horner chain (act_horner.hh) is written on V::size() and the
         # kernel loads ConfigT::VEC_SIZE lanes. Only the LUT gather in act_common.hh (widen /
         # make_index, aie::vector<int32,16>) is fixed at 16 lanes; that is the later LUT variant's.
-        vec_size = elementwise_vec_size(precision['lhs'], device)
+        vec_size = int(device.vector_bytes) // 2 if wide else elementwise_vec_size(precision['lhs'], device)
 
         bank_bytes = int(device.bank_mem_bytes)
         cas_num, staging_contract, io_views, adopted = _tile_views(
@@ -234,9 +255,13 @@ class ActivationHornerOpImplVariant(OpImplVariant):
 
         activation = str(node.metadata.get('activation', '')).lower()
 
-        hp = horner_params(
-            node.name, activation, precision['lhs'], precision['output'], directives.get('horner_degree')
-        )
+        hp = horner_params(node.name, activation, core_in, precision['output'], directives.get('horner_degree'))
+        if wide:
+            log.warning(
+                f'{node.name}: horner {activation} on int8 runs the int16 core (degree {hp.degree}); its error is the '
+                'polynomial fit (about 2-6 int8 LSB), no lower than at int16 and no faster. method=lut is the more '
+                'accurate int8 method (<= 0.54 LSB). See logs/D-005/findings.md.'
+            )
         shift, out_q = hp.shift, hp.out_q
         accumulator_tag = infer_accumulator_tag(device, precision['lhs'], precision['lhs'])
 
@@ -254,12 +279,15 @@ class ActivationHornerOpImplVariant(OpImplVariant):
             accumulator_tag=accumulator_tag,
             adopted_staging=None if adopted is None else adopted.port_staging,
             microtile=io_views[in_tensor.name].microtile,
+            wide=wide,
         )
 
     def validate_config(self, node: OpNode, config: ActivationConfig, _device) -> None:
         activation = str(node.metadata.get('activation', '')).lower()
         dtype_str = config.precision['lhs'].format
         frac_in = int(config.precision['lhs'].frac)
+        if config.wide:
+            dtype_str, frac_in = 'int16', frac_in + lut_model.WIDEN_BITS
         check_horner_params(node.name, activation, dtype_str, frac_in, config.flags.degree, config.shift)
 
         elements = int(math.prod(config.io_views[input_tensor_for_role(node, 'lhs').name].tile))
@@ -355,10 +383,16 @@ class ActivationLutOpImplVariant(ActivationHornerOpImplVariant):
             'lhs': resolve_exact_storage_dtype(in_tensor.precision, namespace='lhs', layer_name=node.name),
             'output': resolve_exact_storage_dtype(out_tensor.precision, namespace='output', layer_name=node.name),
         }
-        check_act_format(node.name, precision['lhs'].format, generation)
+        check_act_format(node.name, precision['lhs'].format, generation, 'lut')
 
         dtype, frac_in, width = precision['lhs'].format, int(precision['lhs'].frac), int(precision['lhs'].width)
-        ef = lut_model.entry_frac(dtype, frac_in, activation)
+        # An int8 tensor runs through the int16 table (widen by WIDEN_BITS in, narrow out): the table, its size
+        # and the index all belong to int16 at frac + WIDEN_BITS; only the tensors stay int8.
+        wide = dtype == 'int8'
+        table_dtype, table_frac = ('int16', frac_in + lut_model.WIDEN_BITS) if wide else (dtype, frac_in)
+        ef = (
+            lut_model.wide_entry_frac(activation, frac_in) if wide else lut_model.entry_frac(dtype, frac_in, activation)
+        )
         out_width, out_frac = int(precision['output'].width), int(precision['output'].frac)
         if out_width != width or out_frac != ef:
             raise ConfigRefused(
@@ -370,21 +404,29 @@ class ActivationLutOpImplVariant(ActivationHornerOpImplVariant):
         lookup_bank_bits = device.lookup_bank_bits
         size = directives.get('lut_size')
         if size is None:
-            size = lut_model.default_size(activation, dtype, frac_in, bank_bytes, lookup_bank_bits)
+            size = lut_model.default_size(activation, table_dtype, table_frac, bank_bytes, lookup_bank_bits)
         size = int(size)
-        cap = lut_model.max_size(activation, dtype, frac_in, bank_bytes, lookup_bank_bits)
-        lo = lut_model.min_size(activation, dtype)
+        cap = lut_model.max_size(activation, table_dtype, table_frac, bank_bytes, lookup_bank_bits)
+        lo = lut_model.min_size(activation, table_dtype)
         if size > cap:
             raise ConfigRefused(
-                f'{node.name}: lut_size {size} exceeds the cap: at most {cap} for {activation} {dtype} '
-                f'frac {frac_in} on {generation}'
+                f'{node.name}: lut_size {size} exceeds the cap: at most {cap} for {activation} {table_dtype} '
+                f'frac {table_frac} on {generation}'
             )
         if size < lo:
             raise ConfigRefused(
-                f'{node.name}: lut_size {size} is below the minimum: at least {lo} for {activation} {dtype}'
+                f'{node.name}: lut_size {size} is below the minimum: at least {lo} for {activation} {table_dtype}'
             )
 
-        table = lut_model.make_table(activation, dtype, frac_in, size)
+        top_frac = lut_model.max_frac(activation, table_dtype)
+        if top_frac is not None and table_frac > top_frac:
+            raise ConfigRefused(
+                f'{node.name}: {activation} lut at frac {table_frac} ({table_dtype}) cannot hold max(x, 0) up to its '
+                f'range {lut_model.RANGE[activation]}: at most frac {top_frac}'
+                + (f' ({top_frac - lut_model.WIDEN_BITS} on the int8 tensor)' if wide else '')
+            )
+
+        table = lut_model.make_table(activation, table_dtype, table_frac, size)
 
         elem_bytes = max(1, width // 8)
         vec_size = 16
@@ -400,13 +442,16 @@ class ActivationLutOpImplVariant(ActivationHornerOpImplVariant):
             io_views=io_views,
             alternating_horizontal=device.alternating_horizontal,
             flags=flags,
-            shift=0,
-            out_q=ef,
+            shift=lut_model.WIDEN_BITS if wide else 0,
+            out_q=ef + lut_model.WIDEN_BITS if wide else ef,
             accumulator_tag=infer_accumulator_tag(device, precision['lhs'], precision['lhs']),
             adopted_staging=None if adopted is None else adopted.port_staging,
             microtile=io_views[in_tensor.name].microtile,
-            lut_tables=tuple(tuple(int(v) for v in arr) for arr in lut_model.layout(table, dtype, lookup_bank_bits)),
+            lut_tables=tuple(
+                tuple(int(v) for v in arr) for arr in lut_model.layout(table, table_dtype, lookup_bank_bits)
+            ),
             lut_stack_bank=stack_bank,
+            wide=wide,
         )
 
     def validate_config(self, node: OpNode, config: ActivationConfig, _device) -> None:

@@ -4,7 +4,7 @@ struct {{L.struct_name}} {
   using data_t = {{P.precision.lhs.c_type}};
   using result_t = {{P.precision.output.c_type}};
   using acc_scalar_t = {{P.accumulator_tag}};
-  using store_t = {{ 'uint16_t' if P.precision.lhs.width == 16 else 'uint32_t' }};
+  using store_t = {{ 'uint16_t' if (P.precision.lhs.width == 16 or P.wide) else 'uint32_t' }};
   static constexpr int ACT_SHIFT = {{P.shift}};
   static constexpr int ACT_OUT_Q = {{P.out_q}};
   static constexpr int CAS_NUM = {{P.parallelism.cas_num}};
@@ -22,7 +22,9 @@ struct {{L.struct_name}} {
   static constexpr int ACT_METHOD = {{ P.flags.method }};
   static constexpr int ACT_LUT_SIZE = {{P.flags.lut_size}};
   static constexpr int ACT_LUT_STACK_BANK = {{P.lut_stack_bank}};
-  static constexpr int ACT_FRAC_IN = {{ P.precision.lhs.frac }};
+  // wide: an int8 tensor computed through the int16 table (act type Q<int16, frac + 8>); the kernel widens in, narrows out
+  static constexpr int ACT_WIDE = {{ 1 if P.wide else 0 }};
+  static constexpr int ACT_FRAC_IN = {{ P.precision.lhs.frac + (8 if P.wide else 0) }};
   static constexpr int ACT_FRAC_OUT = {{ P.precision.output.frac }};
 {% if P.lut_tables | length == 1 %}
   inline static constexpr store_t LUT_TAB[ACT_LUT_SIZE] = { {%- for v in P.lut_tables[0] -%}{{ v }}{{ ", " if not loop.last }}{%- endfor -%} };

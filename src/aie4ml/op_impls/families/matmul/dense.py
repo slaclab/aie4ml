@@ -39,7 +39,8 @@ from ...utils.precision import (
     resolve_operand_precision,
     resolve_output_scale_shift,
 )
-from ..activation.activation import check_horner_params, horner_params
+from ..activation import lut_model
+from ..activation.activation import WideStorage, check_act_format, check_horner_params, horner_params
 from .common import (
     bitwidths_supported,
     check_register_transpose,
@@ -212,7 +213,13 @@ class _DenseVariantBase(_MatmulFamilyVariantBase):
             rows_precision = fused_act.input_precision
             rows = resolve_exact_storage_dtype(rows_precision, namespace='rows', layer_name=node.name)
             rounding_rows = rows
-            hp = horner_params(node.name, fused_act.activation, rows, precision['output'], fused_act.horner_degree)
+            wide = rows.format == 'int8'
+            if (
+                wide
+            ):  # int8 rows run through the int16 Horner core (widen in the epilogue), as the standalone kernel does
+                check_act_format(node.name, rows.format, device.generation, 'horner')
+            core_in = WideStorage('int16', int(rows.frac) + lut_model.WIDEN_BITS) if wide else rows
+            hp = horner_params(node.name, fused_act.activation, core_in, precision['output'], fused_act.horner_degree)
             act = DenseActConfig(
                 fused_act.activation,
                 hp.fn,
@@ -223,6 +230,7 @@ class _DenseVariantBase(_MatmulFamilyVariantBase):
                 hp.shift,
                 rows.format,
                 infer_accumulator_tag(device, rows, rows),
+                wide,
             )
         shift = (
             0
@@ -320,7 +328,8 @@ class _DenseVariantBase(_MatmulFamilyVariantBase):
             raise ValueError(f'{node.name}: dense accumulator output shift must be non-negative, got {config.shift}.')
         if config.act is not None:
             act = config.act
-            check_horner_params(node.name, act.activation, act.rows_format, act.frac_in, act.degree, act.shift)
+            core_format = 'int16' if act.wide else act.rows_format
+            check_horner_params(node.name, act.activation, core_format, act.frac_in, act.degree, act.shift)
 
     def build_ports(self, node: OpNode, config: DenseConfig):
         cas_length = int(config.parallelism.cas_length)

@@ -222,13 +222,14 @@ def _fuse_residual(graph, add) -> bool:
 
 
 def _same_horner_storage(name, rows, out) -> bool:
-    """Whether the rows and the output resolve to one Horner-capable storage format (int16 or int32)."""
+    """Whether the rows and the output resolve to one Horner-capable storage format (int16 or int32; int8 runs through
+    the int16 core, a gen1 path the Dense refuses on other devices)."""
     try:
         rows_fmt = resolve_exact_storage_dtype(rows, namespace='lhs', layer_name=name).format
         out_fmt = resolve_exact_storage_dtype(out, namespace='lhs', layer_name=name).format
     except Exception:
         return False
-    return rows_fmt == out_fmt and rows_fmt in {'int16', 'int32'}
+    return rows_fmt == out_fmt and rows_fmt in {'int8', 'int16', 'int32'}
 
 
 def keeps_values(source, result) -> bool:

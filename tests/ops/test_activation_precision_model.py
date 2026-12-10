@@ -126,10 +126,14 @@ def test_horner_params_degree_above_table_is_config_refused():
 @pytest.mark.parametrize('dtype', ['int8', 'uint8', 'uint16', 'uint32', 'bfloat16', 'float32', 'int4'])
 @pytest.mark.parametrize('generation', ['AIE', 'AIE-ML'])
 def test_check_act_format_refuses_unsupported(dtype, generation):
-    """Only int16 and int32 are activation input formats on either generation."""
+    """int16 and int32 are activation input formats on either generation; int8 only on AIE (through the int16 kernels)."""
     from aie4ml.errors import ConfigRefused
     from aie4ml.op_impls.families.activation.activation import check_act_format
 
+    if dtype == 'int8' and generation == 'AIE':
+        for method in ('horner', 'lut'):
+            check_act_format('act', dtype, generation, method)
+        return
     with pytest.raises(ConfigRefused, match='supported: int16, int32'):
         check_act_format('act', dtype, generation)
 
@@ -150,3 +154,14 @@ def test_negative_shift_names_nearest_precision():
     with pytest.raises(ConfigRefused, match='would need a widen') as exc:
         check_horner_params('act', 'gelu', 'int16', 10, 7, -1)
     assert 'nearest working output: frac 9' in str(exc.value)
+
+
+def test_horner_params_refuses_int8_rows():
+    """A fused or other direct caller must not hand int8 rows to horner_params: the standalone int8 path converts first."""
+    from types import SimpleNamespace
+
+    from aie4ml.errors import ConfigRefused
+    from aie4ml.op_impls.families.activation.activation import horner_params
+
+    with pytest.raises(ConfigRefused, match='int8 rows'):
+        horner_params('act', 'tanh', SimpleNamespace(format='int8', frac=5), SimpleNamespace(frac=6), None)

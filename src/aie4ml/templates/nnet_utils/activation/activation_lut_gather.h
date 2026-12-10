@@ -14,7 +14,11 @@ class activation_lut_gather_kernel {
 public:
   using data_t = typename ConfigT::data_t;
   using result_t = typename ConfigT::result_t;
-  using ActT = typename act_select<ConfigT::ACT_FN, Act::Q<data_t, ConfigT::ACT_FRAC_IN>,
+  // ACT_WIDE: an int8 tensor is computed through the int16 table (see run()); the Act:: type is then int16
+  // at frac + 8, and data_t / result_t stay int8.
+  static constexpr bool wide = ConfigT::ACT_WIDE != 0;
+  using act_t = std::conditional_t<wide, int16, data_t>;
+  using ActT = typename act_select<ConfigT::ACT_FN, Act::Q<act_t, ConfigT::ACT_FRAC_IN>,
                                    Act::lut, ConfigT::ACT_LUT_SIZE>::type;
   using store_t = typename ActT::store_type;
   static constexpr int N = ConfigT::ACT_LUT_SIZE;

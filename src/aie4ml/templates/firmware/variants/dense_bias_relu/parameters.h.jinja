@@ -18,6 +18,7 @@ struct {{L.struct_name}} {
   static constexpr int ACT_FN = {{P.act.fn}}, ACT_METHOD = {{P.act.method}}, ACT_DEGREE = {{P.act.degree}};
   static constexpr int ACT_FRAC_IN = {{P.act.frac_in}}, ACT_OUT_Q = {{P.act.out_q}}, ACT_SHIFT = {{P.act.shift}};
   using act_acc_t = {{P.act.accumulator_tag}};
+  static constexpr bool ACT_WIDE = {{ 'true' if P.act.wide else 'false' }};  // int8 rows through the int16 core
 {% endif %}
   static constexpr bool TRANSPOSE_INPUT = {{ 'true' if P.flags.transpose_lhs else 'false' }};
   static constexpr int SHIFT = {{P.shift}};

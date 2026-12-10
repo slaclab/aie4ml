@@ -68,6 +68,8 @@ class DenseActConfig:
     shift: int
     rows_format: str
     accumulator_tag: Optional[str]
+    #: True when int8 rows run through the int16 core (frac_in is then the int16 frac, rows_format stays 'int8').
+    wide: bool = False
 
 
 @dataclass(frozen=True)

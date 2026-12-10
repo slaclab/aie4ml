@@ -15,12 +15,19 @@ template<typename ConfigT, typename T, unsigned N>
 __attribute__((always_inline)) inline aie::vector<T, N> dense_activation(const aie::vector<T, N>& y) {
   if constexpr (ConfigT::USE_ACT) {
 #if DENSE_HAS_ACTIVATION
-    using ActT = typename act_select<ConfigT::ACT_FN, Act::Q<T, ConfigT::ACT_FRAC_IN>, ConfigT::ACT_METHOD,
+    // ACT_WIDE: int8 rows run through the int16 core at frac + 8 (widen below), as the standalone kernel does.
+    using act_t = std::conditional_t<ConfigT::ACT_WIDE, int16, T>;
+    using ActT = typename act_select<ConfigT::ACT_FN, Act::Q<act_t, ConfigT::ACT_FRAC_IN>, ConfigT::ACT_METHOD,
                                      ConfigT::ACT_DEGREE>::type;
     static_assert(!ActT::needs_table, "a fused activation is the horner (table-free) path only");
     static_assert(out_q_matches<ActT, ConfigT>(), "fused activation: Python out_q disagrees with Act:: out_q");
     Act::set_modes<ActT>();
-    const auto a = Act::apply<ActT>(y);
+    aie::vector<act_t, N> x;
+    if constexpr (ConfigT::ACT_WIDE)
+      x = aie::to_vector<int16>(aie::from_vector<typename ConfigT::act_acc_t>(y.unpack(), 8), 0);
+    else
+      x = y;
+    const auto a = Act::apply<ActT>(x);
     const auto out = aie::to_vector<T>(aie::from_vector<typename ConfigT::act_acc_t>(a), ConfigT::ACT_SHIFT);
     aie::set_rounding(ConfigT::ROUNDING);
     aie::set_saturation(ConfigT::SATURATION);

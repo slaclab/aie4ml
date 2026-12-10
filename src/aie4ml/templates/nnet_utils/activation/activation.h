@@ -15,9 +15,12 @@ public:
   using data_t = typename ConfigT::data_t;
   using result_t = typename ConfigT::result_t;
   using acc_scalar_t = typename ConfigT::acc_scalar_t;
+  // ACT_WIDE: an int8 tensor is computed through the int16 core (see run()), the Act:: type is int16 at frac + 8.
+  static constexpr bool wide = ConfigT::ACT_WIDE != 0;
+  using act_t = std::conditional_t<wide, int16, data_t>;
   using ActT = typename act_select<
       ConfigT::ACT_FN,
-      Act::Q<data_t, ConfigT::ACT_FRAC_IN>,
+      Act::Q<act_t, ConfigT::ACT_FRAC_IN>,
       ConfigT::ACT_METHOD,
       ConfigT::ACT_DEGREE
   >::type;

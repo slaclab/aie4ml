@@ -23,7 +23,9 @@ struct {{L.struct_name}} {
   static constexpr int ACT_FN = {{ P.flags.fn }};
   static constexpr int ACT_METHOD = {{ P.flags.method }};
   static constexpr int ACT_DEGREE = {{ P.flags.degree }};
-  static constexpr int ACT_FRAC_IN = {{ P.precision.lhs.frac }};
+  // wide: an int8 tensor computed through the int16 core (act type Q<int16, frac + 8>); the kernel widens in
+  static constexpr int ACT_WIDE = {{ 1 if P.wide else 0 }};
+  static constexpr int ACT_FRAC_IN = {{ P.precision.lhs.frac + (8 if P.wide else 0) }};
   static constexpr int ACT_FRAC_OUT = {{ P.precision.output.frac }};
   static constexpr int col_placement = {{L.placement.col}};
   static constexpr int row_placement = {{L.placement.row}};

@@ -49,8 +49,11 @@ class ResolveActivationPrecision(AIEPass):
             storage = resolve_exact_storage_dtype(in_tv.precision, namespace='lhs', layer_name=node.name)
             if str(node.directives.get('method') or '').lower() == 'lut':
                 # The table fixes the output frac (lut_model.entry_frac); the Horner branch below never applies.
-                if fn in lut_model.TABLE_FNS and storage.format in ('int16', 'int32'):
-                    ef = lut_model.entry_frac(storage.format, int(storage.frac), fn)
+                if fn in lut_model.TABLE_FNS and storage.format in ('int8', 'int16', 'int32'):
+                    if storage.format == 'int8':
+                        ef = lut_model.wide_entry_frac(fn, int(storage.frac))
+                    else:
+                        ef = lut_model.entry_frac(storage.format, int(storage.frac), fn)
                     out_tv = node.outputs[0]
                     new = dataclasses.replace(out_tv.precision, width=storage.width, frac=ef)
                     if out_tv.precision != new:
@@ -60,18 +63,21 @@ class ResolveActivationPrecision(AIEPass):
                             f'{storage.width - ef}> (LUT entry frac {ef})'
                         )
                 continue
-            if storage.format not in ('int16', 'int32'):
+            if storage.format not in ('int8', 'int16', 'int32'):
                 continue
 
-            frac_in = int(storage.frac)
-            cap = max_degree_for(fn, storage.format, frac_in)
+            # an int8 tensor runs through the int16 core at frac + WIDEN_BITS; its output narrows by the same bits
+            wide = storage.format == 'int8'
+            core_format = 'int16' if wide else storage.format
+            frac_in = int(storage.frac) + (lut_model.WIDEN_BITS if wide else 0)
+            cap = max_degree_for(fn, core_format, frac_in)
             degree = node.directives.get('horner_degree') or min(DEFAULT_DEGREE, cap)
             if degree > cap:
                 continue
-            if fn in ODD_FORM and usq_shift_for(fn, storage.format, frac_in) < 0:
+            if fn in ODD_FORM and usq_shift_for(fn, core_format, frac_in) < 0:
                 continue
 
-            out_q = out_q_for(fn, storage.format, frac_in, degree)
+            out_q = out_q_for(fn, core_format, frac_in, degree) - (lut_model.WIDEN_BITS if wide else 0)
             width = storage.width
             out_tv = node.outputs[0]
             new = dataclasses.replace(out_tv.precision, width=width, frac=out_q)

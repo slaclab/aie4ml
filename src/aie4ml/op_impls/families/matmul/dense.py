@@ -39,7 +39,7 @@ from ...utils.precision import (
     resolve_operand_precision,
     resolve_output_scale_shift,
 )
-from ..activation import lut_model
+from ..activation import accuracy, lut_model
 from ..activation.activation import WideStorage, check_act_format, check_horner_params, horner_params
 from .common import (
     bitwidths_supported,
@@ -86,6 +86,16 @@ def resolve_fused_horner(node: OpNode, device, fused_act, output_storage) -> Tup
         rows.format,
         infer_accumulator_tag(device, rows, rows),
         wide,
+    )
+    accuracy.report(
+        node.name,
+        fused_act.activation,
+        rows.format,
+        int(rows.frac),
+        int(output_storage.frac),
+        device,
+        degree=hp.degree,
+        standalone=False,
     )
     return act, rows
 

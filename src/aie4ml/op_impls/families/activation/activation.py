@@ -24,7 +24,7 @@ from ...utils.io import view_perm, view_shape
 from ...utils.precision import infer_accumulator_tag, resolve_exact_storage_dtype
 from ...utils.tensor_view import microtile_from_staging
 from ..elementwise.common import elementwise_vec_size
-from . import lut_model
+from . import accuracy, lut_model
 from .config import ActivationConfig, ActivationFlags
 from .precision_model import (
     ODD_FORM,
@@ -295,12 +295,15 @@ class ActivationHornerOpImplVariant(OpImplVariant):
         activation = str(node.metadata.get('activation', '')).lower()
 
         hp = horner_params(node.name, activation, core_in, precision['output'], directives.get('horner_degree'))
-        if wide:
-            log.warning(
-                f'{node.name}: horner {activation} on int8 runs the int16 core (degree {hp.degree}); its error is the '
-                'polynomial fit (about 2-6 int8 LSB), no lower than at int16 and no faster. method=lut is the more '
-                'accurate int8 method (<= 0.54 LSB). See logs/D-005/findings.md.'
-            )
+        accuracy.report(
+            node.name,
+            activation,
+            precision['lhs'].format,
+            int(precision['lhs'].frac),
+            int(precision['output'].frac),
+            device,
+            degree=hp.degree,
+        )
         shift, out_q = hp.shift, hp.out_q
         accumulator_tag = infer_accumulator_tag(device, precision['lhs'], precision['lhs'])
 
@@ -466,6 +469,7 @@ class ActivationLutOpImplVariant(ActivationHornerOpImplVariant):
         check_frac_range(node.name, activation, table_dtype, table_frac, wide=wide)
 
         table = lut_model.make_table(activation, table_dtype, table_frac, size)
+        accuracy.report(node.name, activation, dtype, frac_in, out_frac, device, size=size)
 
         elem_bytes = max(1, width // 8)
         vec_size = 16

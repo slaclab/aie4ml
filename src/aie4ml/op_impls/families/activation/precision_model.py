@@ -86,6 +86,66 @@ AMAX = {
 }
 
 
+#: FIT_ERROR[fn][degree] = max|p(x) - f(x)| over [-RANGE, RANGE] of the fp64 polynomial whose coefficients
+#: act_poly_coeffs.hh holds (the header's rounded values, 65536-point grid). The error a Horner activation cannot
+#: beat at any storage width; accuracy.py turns it into output LSB. Generated with the project's
+#: test/act_model.poly_fit (which returns exactly the header's printed coefficients); same drift caveat as AMAX.
+FIT_ERROR = {
+    'tanh': {
+        1: 4.237e-01,
+        2: 4.237e-01,
+        3: 2.284e-01,
+        4: 2.284e-01,
+        5: 1.225e-01,
+        6: 1.225e-01,
+        7: 6.411e-02,
+        8: 6.411e-02,
+        9: 3.285e-02,
+        10: 3.285e-02,
+        11: 1.656e-02,
+        12: 1.656e-02,
+        13: 8.246e-03,
+    },
+    'sigmoid': {
+        1: 2.118e-01,
+        2: 2.118e-01,
+        3: 1.142e-01,
+        4: 1.142e-01,
+        5: 6.124e-02,
+        6: 6.124e-02,
+        7: 3.205e-02,
+        8: 3.205e-02,
+        9: 1.643e-02,
+    },
+    'gelu': {
+        1: 1.062e00,
+        2: 2.998e-01,
+        3: 2.998e-01,
+        4: 1.359e-01,
+        5: 1.359e-01,
+        6: 5.835e-02,
+        7: 5.835e-02,
+        8: 2.185e-02,
+        9: 2.185e-02,
+        10: 7.086e-03,
+        11: 7.086e-03,
+        12: 2.007e-03,
+        13: 2.007e-03,
+    },
+    'elu': {
+        1: 2.164e00,
+        2: 6.470e-01,
+        3: 5.613e-01,
+        4: 3.113e-01,
+        5: 2.634e-01,
+        6: 1.768e-01,
+        7: 1.472e-01,
+        8: 1.093e-01,
+        9: 9.046e-02,
+    },
+}
+
+
 def magnitude_bits(dtype: str) -> int:
     """Bits of magnitude, i.e. excluding the sign. Twin of the reference model's magnitude_bits,
     V1-scoped (see module docstring)."""

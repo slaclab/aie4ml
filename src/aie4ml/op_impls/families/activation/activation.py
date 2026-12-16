@@ -28,15 +28,14 @@ from . import lut_model
 from .config import ActivationConfig, ActivationFlags
 from .precision_model import (
     ODD_FORM,
-    frac_u_for,
+    RANGE,
     acc32_overflows,
+    frac_u_for,
     max_degree_for,
+    max_frac_for,
     min_frac_for,
     out_q_for,
     usq_shift_for,
-    max_frac_for,
-    pinned_frac,
-    RANGE,
 )
 from .resolver import ACT_FN_IDS
 
@@ -60,9 +59,12 @@ DEFAULT_DEGREE = 7
 
 #: Input formats the activation family accepts, per generation (key = device.generation). Anything
 #: else is refused with ConfigRefused in resolve() (check_act_format), naming the supported formats.
+#: int8 and int16 only (user decision 2026-12-16): aie4ml's models use no int32 tensor on either generation. A layer
+#: can still be configured to write one (a Dense with an ap_fixed<32,...> result); an activation reading it is refused
+#: here, by name. The Act:: headers still build int32 and their compile-time guards cover it.
 ACT_FORMATS = {
-    'AIE': {'int16': ('horner', 'lut'), 'int32': ('horner', 'lut'), 'int8': ('horner', 'lut')},
-    'AIE-ML': {'int16': ('horner', 'lut'), 'int32': ('horner', 'lut'), 'int8': ('horner', 'lut')},
+    'AIE': {'int16': ('horner', 'lut'), 'int8': ('horner', 'lut')},
+    'AIE-ML': {'int16': ('horner', 'lut'), 'int8': ('horner', 'lut')},
 }
 
 

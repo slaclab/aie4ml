@@ -120,8 +120,8 @@ def max_degree_int16(fn: str, frac: int) -> int:
 
 
 def acc32_overflows(fn: str, dtype: str, frac: int, degree: int, generation: str) -> bool:
-    """True where the first Horner product overflows the 32-bit accumulator and the kernel wraps. AIE-ML only: AIE (gen1)
-    accumulates int16 products in 48 bits and holds the value.
+    """True where the first Horner product overflows the 32-bit accumulator and the kernel wraps. AIE-ML only: AIE
+    (gen1) accumulates int16 products in 48 bits and holds the value.
     Measured (acc32 against acc64 over the whole int16 code range, every function, frac 0..15, degree 1..13):
     the only hit is elu degree 1 at frac 15, which the widened int8 frac 7 reaches. Twin of the reference
     model's acc32_overflows and of the static_assert in Act::Poly_Eval."""

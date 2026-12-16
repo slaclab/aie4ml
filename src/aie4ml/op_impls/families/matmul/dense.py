@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
-from typing import Any, ClassVar, Dict
+from typing import Any, ClassVar, Dict, Optional, Tuple
 
 import numpy as np
 
@@ -60,6 +60,42 @@ from .config import DenseActConfig, DenseConfig, DenseFlags, DensePoolConfig, De
 from .resolver import _build_matmul_io_views, _resolve_parallelism, _resolve_tile_cfg, matmul_dims
 
 POOL_SELECTOR_ROWS = 8  # code rows one selector product sums (dense_pool.cpp): the K of its M x 8 x N mmul
+
+
+def resolve_fused_horner(node: OpNode, device, fused_act, output_storage) -> Tuple[DenseActConfig, Any]:
+    """The epilogue config of a Horner activation fused into `node` (a Dense or a Conv2D, dense_activation.h) and the
+    storage of the rows it reads: the accumulators narrow to those rows, the activation runs on them and writes
+    `output_storage`. One function for both producers, so the two run the same arithmetic as the standalone kernel."""
+    if device.generation not in ('AIE', 'AIE-ML'):
+        raise ConfigRefused(
+            f'{node.name}: a fused {fused_act.activation} runs on AIE and AIE-ML only, not {device.generation}.'
+        )
+    rows = resolve_exact_storage_dtype(fused_act.input_precision, namespace='rows', layer_name=node.name)
+    check_act_format(node.name, rows.format, device.generation, 'horner')
+    wide = rows.format == 'int8'  # int8 rows run through the int16 Horner core, as the standalone kernel does
+    core_in = WideStorage('int16', int(rows.frac) + lut_model.WIDEN_BITS) if wide else rows
+    hp = horner_params(node.name, fused_act.activation, core_in, output_storage, fused_act.horner_degree)
+    act = DenseActConfig(
+        fused_act.activation,
+        hp.fn,
+        hp.method,
+        hp.degree,
+        hp.frac_in,
+        hp.out_q,
+        hp.shift,
+        rows.format,
+        infer_accumulator_tag(device, rows, rows),
+        wide,
+    )
+    return act, rows
+
+
+def check_fused_horner(node: OpNode, act: Optional[DenseActConfig], device) -> None:
+    """Refuse a fused Horner epilogue the standalone kernel would refuse (frac rule, degree cap, acc32, shift)."""
+    if act is None:
+        return
+    core_format = 'int16' if act.wide else act.rows_format
+    check_horner_params(node.name, act.activation, core_format, act.frac_in, act.degree, act.shift, device.generation)
 
 
 class _MatmulFamilyVariantBase(OpImplVariant):
@@ -206,32 +242,8 @@ class _DenseVariantBase(_MatmulFamilyVariantBase):
         rows_precision = node.outputs[0].precision if fused is None else fused.input_precision
         act, rounding_rows = None, precision['output']
         if fused_act is not None and fused_act.activation != 'relu':
-            if device.generation not in ('AIE', 'AIE-ML'):
-                raise ConfigRefused(
-                    f'{node.name}: a fused {fused_act.activation} runs on AIE and AIE-ML only, not {device.generation}.'
-                )
-            rows_precision = fused_act.input_precision
-            rows = resolve_exact_storage_dtype(rows_precision, namespace='rows', layer_name=node.name)
-            rounding_rows = rows
-            wide = rows.format == 'int8'
-            if (
-                wide
-            ):  # int8 rows run through the int16 Horner core (widen in the epilogue), as the standalone kernel does
-                check_act_format(node.name, rows.format, device.generation, 'horner')
-            core_in = WideStorage('int16', int(rows.frac) + lut_model.WIDEN_BITS) if wide else rows
-            hp = horner_params(node.name, fused_act.activation, core_in, precision['output'], fused_act.horner_degree)
-            act = DenseActConfig(
-                fused_act.activation,
-                hp.fn,
-                hp.method,
-                hp.degree,
-                hp.frac_in,
-                hp.out_q,
-                hp.shift,
-                rows.format,
-                infer_accumulator_tag(device, rows, rows),
-                wide,
-            )
+            act, rows = resolve_fused_horner(node, device, fused_act, precision['output'])
+            rows_precision, rounding_rows = fused_act.input_precision, rows
         shift = (
             0
             if is_float
@@ -326,12 +338,7 @@ class _DenseVariantBase(_MatmulFamilyVariantBase):
     def validate_config(self, node: OpNode, config: DenseConfig, device) -> None:
         if config.shift < 0:
             raise ValueError(f'{node.name}: dense accumulator output shift must be non-negative, got {config.shift}.')
-        if config.act is not None:
-            act = config.act
-            core_format = 'int16' if act.wide else act.rows_format
-            check_horner_params(
-                node.name, act.activation, core_format, act.frac_in, act.degree, act.shift, device.generation
-            )
+        check_fused_horner(node, config.act, device)
 
     def build_ports(self, node: OpNode, config: DenseConfig):
         cas_length = int(config.parallelism.cas_length)

@@ -129,7 +129,8 @@ void depthwise_conv2d_single<ConfigT>::run(input_buffer<data_t>& ifm,
 
       depthwise_unroll<D::GROUPS>([&](auto q) __attribute__((always_inline)) {
         auto tile = C[q].template to_vector<result_t>(ConfigT::SHIFT);
-        if constexpr (ConfigT::USE_RELU) tile = aie::max(tile, result_t(0));
+        if constexpr (ConfigT::USE_ACT) tile = dense_activation<ConfigT>(tile);
+        else if constexpr (ConfigT::USE_RELU) tile = aie::max(tile, result_t(0));
         aie::store_v(out + ((block * ConfigT::OUT_ROWS + ConfigT::OUT_ORIGIN_R + oy) * ConfigT::OUT_COLS +
                             ConfigT::OUT_ORIGIN_C + z + q * OUTS) * 8,
                      tile);

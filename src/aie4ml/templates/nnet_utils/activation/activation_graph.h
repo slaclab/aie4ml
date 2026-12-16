@@ -35,6 +35,7 @@ public:
       kk[row] = kernel::create_object<activation_kernel<ConfigT>>();
       source(kk[row]) = "activation.cpp";
       runtime<ratio>(kk[row]) = 1.0;
+      if (ConfigT::ACT_STACK_BYTES > 0) stack_size(kk[row]) = ConfigT::ACT_STACK_BYTES;   // ERR-020: the Horner frame exceeds 1 KB
     }
 
     for (int row = 0; row < CAS_NUM; ++row) {

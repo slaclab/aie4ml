@@ -694,8 +694,15 @@ namespace Act {
         // the leading coefficient gets more resolution. Forced false for
         // native float: `sym` depends only on (FN,PARAM), and apply_horner_fp32
         // never uses these members, so there's no restructure benefit there.
+        // Forced false when there is a linear tail (gelu/elu) as well: the
+        // degree-1 fit of gelu and elu is a straight line, which the measured
+        // `sym` calls "odd about a constant" (sym 2), and the odd form has no
+        // tail -- the output then stopped at poly(+r) for every x above +r
+        // (gelu int16 frac 9 d1: x = 8.0 gave 2.9, not 6.9; ERR-021). The
+        // model dispatches on the function (tanh/sigmoid only), so this keeps
+        // kernel and model on the same form.
         static constexpr int  sym  = Poly<FN, PARAM>::sym;
-        static constexpr bool odd  = (sym != 0) && !is_native_float;
+        static constexpr bool odd  = (sym != 0) && !is_native_float && !tail;
         static constexpr int  uterms = Poly<FN, PARAM>::uterms;
 
         // u = x*x reaches r*r: 2*log2(r) integer bits plus one for headroom.
@@ -724,6 +731,12 @@ namespace Act {
                       "u = x*x needs a non-negative narrowing shift");
         static_assert(!odd || out_shift >= 0,
                       "the closing x*g(u) needs a non-negative shift");
+
+        // ERR-023: elu degree 1 at int16 frac 15 (the widened int8 frac 7) has a first product c0*x + c1 of
+        // about 2.3e9, above the 2^31 of acc32. gen2 wraps (negative outputs for x >= 95/128). Measured over
+        // the whole int16 code range, every function, frac 0..15, degree 1..13: this is the only overflow.
+        static_assert(is_native_float || !(FN == elu && PARAM == 1 && mag <= 15 && frac >= 15),
+                      "elu degree 1 at int16 frac 15 overflows the 32-bit accumulator -- use degree >= 2 or the lut method");
 
         // c[0] as an integer at q(0) -- the chain's seed.
         static constexpr long long coeff0() {

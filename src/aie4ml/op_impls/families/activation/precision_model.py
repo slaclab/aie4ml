@@ -119,6 +119,14 @@ def max_degree_int16(fn: str, frac: int) -> int:
     raise ValueError(f'precision_model: max_degree_int16 has no table for fn={fn!r}')
 
 
+def acc32_overflows(fn: str, dtype: str, frac: int, degree: int) -> bool:
+    """True where the first Horner product overflows the 32-bit accumulator and the kernel wraps on AIE-ML.
+    Measured (acc32 against acc64 over the whole int16 code range, every function, frac 0..15, degree 1..13):
+    the only hit is elu degree 1 at frac 15, which the widened int8 frac 7 reaches. Twin of the reference
+    model's acc32_overflows and of the static_assert in Act::Poly_Eval."""
+    return dtype == 'int16' and fn == 'elu' and degree == 1 and frac >= 15
+
+
 def poly_max_degree(fn: str, mag: int, frac: int) -> int:
     """Twin of the reference model's poly_max_degree / Act::poly_max_degree."""
     by_range = 13 if RANGE[fn] <= 4 else 9

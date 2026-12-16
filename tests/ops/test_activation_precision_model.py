@@ -165,3 +165,20 @@ def test_horner_params_refuses_int8_rows():
 
     with pytest.raises(ConfigRefused, match='int8 rows'):
         horner_params('act', 'tanh', SimpleNamespace(format='int8', frac=5), SimpleNamespace(frac=6), None)
+
+
+def test_acc32_overflow_guard_refuses_elu_degree1_frac15():
+    """The only (fn, int16 frac, degree) whose first Horner product leaves the 32-bit accumulator (measured over the whole
+    int16 range, frac 0..15, degree 1..13): elu degree 1 at frac 15, which int8 frac 7 reaches when widened. Gen2 wraps."""
+    from aie4ml.errors import ConfigRefused
+    from aie4ml.op_impls.families.activation.activation import check_horner_params
+    from aie4ml.op_impls.families.activation.precision_model import acc32_overflows
+
+    assert acc32_overflows('elu', 'int16', 15, 1)
+    assert not acc32_overflows('elu', 'int16', 14, 1)
+    assert not acc32_overflows('elu', 'int16', 15, 2)
+    assert not acc32_overflows('gelu', 'int16', 15, 1)
+    assert not acc32_overflows('elu', 'int32', 28, 1)
+    with pytest.raises(ConfigRefused, match='overflows the 32-bit accumulator'):
+        check_horner_params('act', 'elu', 'int16', 15, 1, 0)
+    check_horner_params('act', 'elu', 'int16', 14, 1, 0)

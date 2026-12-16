@@ -29,6 +29,7 @@ from .config import ActivationConfig, ActivationFlags
 from .precision_model import (
     ODD_FORM,
     frac_u_for,
+    acc32_overflows,
     max_degree_for,
     min_frac_for,
     out_q_for,
@@ -37,6 +38,13 @@ from .precision_model import (
 from .resolver import ACT_FN_IDS
 
 log = logging.getLogger(__name__)
+
+#: Stack, in bytes, the standalone Horner kernel is given (adf::stack_size). A FIXED safe value, not an estimate: the
+#: kernel's frame was measured at 1056 (gelu int16 d7) to 1312 (elu int16 d7) bytes plus 96 for _main on AIE, over
+#: ADF's default of 1 KB, since the two-vector loop (ERR-020). The activation tile keeps only its stack in
+#: STACK_BANK (the buffers sit in PING_PONG_BANKS), so the larger stack costs no data memory. A proper fix measures the
+#: frame per (function, dtype, degree) and sets stack_size from it; see logs/D-005/findings.md (F5).
+HORNER_STACK_BYTES = 2048
 
 #: activation_functions.hh: Act::horner (the only table-free, non-identity method).
 METHOD_HORNER = 1
@@ -99,6 +107,11 @@ def horner_params(name: str, activation: str, in_storage, out_storage, requested
             'degree or the lut method'
         )
     degree = int(requested_degree) if requested_degree is not None else min(DEFAULT_DEGREE, cap)
+    if acc32_overflows(activation, dtype_str, frac_in, degree):
+        raise ConfigRefused(
+            f'{name}: horner degree {degree} of {activation!r} at input frac {frac_in} ({dtype_str}) overflows the '
+            '32-bit accumulator (the first product c0*x + c1 exceeds 2**31) -- use degree >= 2 or the lut method'
+        )
     out_q = out_q_for(activation, dtype_str, frac_in, degree)
     return HornerParams(ACT_FN_IDS[activation], METHOD_HORNER, degree, frac_in, out_q, out_q - int(out_storage.frac))
 
@@ -112,6 +125,11 @@ def check_horner_params(name: str, activation: str, dtype_str: str, frac_in: int
             f'{name}: horner degree {degree} exceeds the measured cap '
             f'{cap} for {activation!r} at frac {frac_in} ({dtype_str}) -- use a lower '
             'degree or the lut method'
+        )
+    if acc32_overflows(activation, dtype_str, frac_in, degree):
+        raise ConfigRefused(
+            f'{name}: horner degree {degree} of {activation!r} at input frac {frac_in} ({dtype_str}) overflows the '
+            '32-bit accumulator (the first product c0*x + c1 exceeds 2**31) -- use degree >= 2 or the lut method'
         )
     if activation in ODD_FORM and usq_shift_for(activation, dtype_str, frac_in) < 0:
         raise ConfigRefused(
@@ -280,6 +298,7 @@ class ActivationHornerOpImplVariant(OpImplVariant):
             adopted_staging=None if adopted is None else adopted.port_staging,
             microtile=io_views[in_tensor.name].microtile,
             wide=wide,
+            stack_bytes=HORNER_STACK_BYTES,
         )
 
     def validate_config(self, node: OpNode, config: ActivationConfig, _device) -> None:

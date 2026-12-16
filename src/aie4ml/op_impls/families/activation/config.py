@@ -38,3 +38,5 @@ class ActivationConfig:
     lut_stack_bank: Optional[int] = None
     #: True when an int8 tensor runs through the int16 table kernel (widen in, narrow out; lut method on AIE only).
     wide: bool = False
+    #: Stack size in bytes the graph sets on each kernel (adf::stack_size), or 0 to leave ADF's default of 1 KB.
+    stack_bytes: int = 0

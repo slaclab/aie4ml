@@ -119,12 +119,13 @@ def max_degree_int16(fn: str, frac: int) -> int:
     raise ValueError(f'precision_model: max_degree_int16 has no table for fn={fn!r}')
 
 
-def acc32_overflows(fn: str, dtype: str, frac: int, degree: int) -> bool:
-    """True where the first Horner product overflows the 32-bit accumulator and the kernel wraps on AIE-ML.
+def acc32_overflows(fn: str, dtype: str, frac: int, degree: int, generation: str) -> bool:
+    """True where the first Horner product overflows the 32-bit accumulator and the kernel wraps. AIE-ML only: AIE (gen1)
+    accumulates int16 products in 48 bits and holds the value.
     Measured (acc32 against acc64 over the whole int16 code range, every function, frac 0..15, degree 1..13):
     the only hit is elu degree 1 at frac 15, which the widened int8 frac 7 reaches. Twin of the reference
     model's acc32_overflows and of the static_assert in Act::Poly_Eval."""
-    return dtype == 'int16' and fn == 'elu' and degree == 1 and frac >= 15
+    return generation != 'AIE' and dtype == 'int16' and fn == 'elu' and degree == 1 and frac >= 15
 
 
 def poly_max_degree(fn: str, mag: int, frac: int) -> int:
@@ -192,3 +193,35 @@ def min_frac_for(fn: str, dtype: str) -> int:
     if fn in ODD_FORM:
         return -(-frac_u_for(fn, dtype) // 2)
     return 1
+
+
+# ---------------------------------------------------------------------------
+# The frac rule (user decision 2026-12-16): the input format must hold the fit range.
+# ---------------------------------------------------------------------------
+def log2_range(fn: str) -> int:
+    """log2 of the fit range: 2 for tanh/gelu (range 4), 3 for sigmoid/elu (range 8)."""
+    return RANGE[fn].bit_length() - 1
+
+
+def pinned_frac(fn: str, dtype: str) -> int:
+    """The frac at which `dtype` spans exactly [-RANGE, RANGE): mag - log2(RANGE). int16: tanh/gelu 13,
+    sigmoid/elu 12; int32: 29/28. Twin of the reference model's pinned_frac. The frac an automatic mode picks:
+    the finest resolution that still holds the whole fit domain."""
+    return magnitude_bits(dtype) - log2_range(fn)
+
+
+def max_frac_for(fn: str, dtype: str) -> float:
+    """The largest input frac the kernels accept for (fn, dtype): the format must hold [-RANGE, RANGE), so
+    frac <= pinned_frac. Above it the clamp is dead and the function only sees the centre of its domain (elu at
+    int8 frac 7 sees x in [-1, 1)); it also removes the accumulator overflows (elu int16 frac 15, elu int32
+    frac 31). One rule for both methods and both generations; relu/linear have no range (inf). Twin of the
+    static_assert in Act::Poly_Eval / Act::Bounded_Lut / Act::Residual_Lut and of act_model.max_frac_for."""
+    if fn in NO_TABLE:
+        return float('inf')
+    return pinned_frac(fn, dtype)
+
+
+def frac_fits_range(fn: str, dtype: str, frac: int) -> bool:
+    """True where `frac` obeys the frac rule for (fn, dtype) -- the storage dtype of the core (int16 for an int8
+    tensor, at the tensor's frac + 8)."""
+    return frac <= max_frac_for(fn, dtype)

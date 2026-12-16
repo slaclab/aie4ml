@@ -82,13 +82,26 @@ namespace Act {
     // constexpr so traits can reason about it without repeating the
     // preprocessor test; the KERNEL still needs #if (aie::lut must never
     // be instantiated on gen1).
+    //
+    // The macro exists only in the kernel compiles (chess for hw, clang for
+    // x86sim, both with __AIENGINE__), the same two places aie4ml's own
+    // templates read it. The aiecompiler graph/CDO pass is a host compile
+    // with NEITHER macro, and it parses this header through the graph's
+    // kernel declarations. There is no generation there: has_arch is false,
+    // is_gen1/is_gen2 are both false, and every generation-dependent check
+    // below is written as `!has_arch || ...` so the host pass stays inert
+    // rather than silently compiling as one generation (ERR-028: the old
+    // `arch = 20` default made a gen1 graph pass look like gen2).
 #if defined(__AIE_ARCH__)
-    constexpr int arch = __AIE_ARCH__;
+    constexpr bool has_arch = true;
+    constexpr int  arch     = __AIE_ARCH__;
 #else
-    constexpr int arch = 20;          // host-side tooling and the stub tests
+    constexpr bool has_arch = false;  // host pass (aiecompiler graph/CDO), stub tests
+    constexpr int  arch     = 0;
 #endif
-    constexpr bool is_gen1 = (arch == 10);
-    static_assert(arch == 10 || arch == 20,
+    constexpr bool is_gen1 = has_arch && (arch == 10);
+    constexpr bool is_gen2 = has_arch && (arch == 20);
+    static_assert(!has_arch || arch == 10 || arch == 20,
                   "__AIE_ARCH__ must be 10 (AIE/gen1) or 20 (AIE-ML/gen2) -- "
                   "this header has no behaviour defined for any other value, "
                   "and every gen1/gen2 branch here is phrased as arch==10 vs. "
@@ -341,7 +354,7 @@ namespace Act {
                   "bfloat16 does not exist on gen1: a gen1 build fails "       \
                   "inside the AIE API itself. gen1's float type is FP32 -- "   \
                   "use a Q<int*,f> datatype, or build for gen2.");              \
-    static_assert(!(!is_gen1 && std::is_same_v<elem_t<T>, float>),              \
+    static_assert(!has_arch || is_gen1 || !std::is_same_v<elem_t<T>, float>,     \
                   "no LUT path for native float32 on gen2: gen2's float "      \
                   "type is bfloat16. Use bare bfloat16 on gen2, or build "     \
                   "for gen1.")
@@ -363,6 +376,14 @@ namespace Act {
         using format = T;           // T WITH its scale -- needed for frac_of<>
 
         static constexpr bool needs_table = true;
+        // The frac rule (see Poly_Eval): the format must hold [-RANGE, RANGE),
+        // else the index never reaches most of the table (Residual_Lut has
+        // the same bound for its own reason).
+        static_assert(!is_fixed<T> ||
+                      ((long long)RANGE << frac_of<T>) <= (1ll << (8 * (int)sizeof(elem_t<T>) - 1)),
+                      "input frac leaves fewer integer bits than the table's "
+                      "range [-RANGE, RANGE) needs: frac <= mag - log2(RANGE). "
+                      "Use a coarser frac");
         static constexpr bool residual    = false;
         static constexpr bool folded      = false;
 
@@ -598,7 +619,7 @@ namespace Act {
                       "float, or Act::Cast<Q<...>,OUTER>. A bare bfloat16 "
                       "chain diverges past degree 7 -- use "
                       "Act::Tanh<bfloat16,horner,deg> on gen2 instead");
-        static_assert(!is_native_float || is_gen1,
+        static_assert(!has_arch || !is_native_float || is_gen1,
                       "native fp32 Horner is Gen1-only -- gen2's equivalent "
                       "intrinsic is unverified on real silicon. Use "
                       "Act::Cast<Q<int16,f>,bfloat16> instead");
@@ -646,6 +667,22 @@ namespace Act {
                       "tail_live is supposed to make this impossible -- if it "
                       "fires, the clamp_live/tail_live equivalence has been "
                       "broken");
+
+        // THE FRAC RULE (user decision 2026-12-16): the input format must be
+        // able to hold the fit range [-RANGE, RANGE), i.e. frac <= mag -
+        // log2(RANGE) (int16: tanh/gelu 13, sigmoid/elu 12; int32: 29/28; an
+        // int8 tensor runs as int16 at frac + 8, so 5/4 on the tensor). Above
+        // it the clamp is dead and the function only ever sees the centre of
+        // its domain (elu at int8 frac 7 sees x in [-1, 1)); it also removes
+        // every accumulator overflow found so far (ERR-023 elu int16 frac 15,
+        // ERR-026 elu int32 frac 31). Twins: precision_model.max_frac_for
+        // (aie4ml, ConfigRefused), act_model.max_frac_for (driver expectation).
+        static_assert(is_native_float ||
+                      ((long long)RANGE << frac_of<T>) <= (1ll << (8 * (int)sizeof(elem_t<T>) - 1)),
+                      "input frac leaves fewer integer bits than the fit range "
+                      "[-RANGE, RANGE) needs: frac <= mag - log2(RANGE) "
+                      "(int16 tanh/gelu 13, sigmoid/elu 12; int32 29/28; "
+                      "int8 tensors 5/4). Use a coarser frac");
 
         // No table, so these exist only so a graph can read them uniformly --
         // Lut_Graph names store_type unconditionally to size its (unused)
@@ -733,9 +770,9 @@ namespace Act {
                       "the closing x*g(u) needs a non-negative shift");
 
         // ERR-023: elu degree 1 at int16 frac 15 (the widened int8 frac 7) has a first product c0*x + c1 of
-        // about 2.3e9, above the 2^31 of acc32. gen2 wraps (negative outputs for x >= 95/128). Measured over
+        // about 2.3e9, above the 2^31 of acc32. gen2 wraps (gen1 holds 48 bits and is fine) (negative outputs for x >= 95/128). Measured over
         // the whole int16 code range, every function, frac 0..15, degree 1..13: this is the only overflow.
-        static_assert(is_native_float || !(FN == elu && PARAM == 1 && mag <= 15 && frac >= 15),
+        static_assert(!has_arch || is_native_float || is_gen1 || !(FN == elu && PARAM == 1 && mag <= 15 && frac >= 15),
                       "elu degree 1 at int16 frac 15 overflows the 32-bit accumulator -- use degree >= 2 or the lut method");
 
         // c[0] as an integer at q(0) -- the chain's seed.
@@ -857,7 +894,7 @@ namespace Act {
                       "a gen1 build can only ever legally reach this "
                       "specialisation with OUTER=float");
 #endif
-        static_assert(!std::is_same_v<OUTER, float> || is_gen1,
+        static_assert(!has_arch || !std::is_same_v<OUTER, float> || is_gen1,
                       "Act::Cast<..,float> is Gen1-only today, matching "
                       "the native fp32 path (Act::Tanh<float,...>) it is "
                       "being benchmarked against");

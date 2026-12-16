@@ -323,13 +323,15 @@ class _DenseVariantBase(_MatmulFamilyVariantBase):
             rom_artifact(inst, 'bias', '1d', packed_bias, p.precision['bias'], 'bias'),
         ]
 
-    def validate_config(self, node: OpNode, config: DenseConfig, _device) -> None:
+    def validate_config(self, node: OpNode, config: DenseConfig, device) -> None:
         if config.shift < 0:
             raise ValueError(f'{node.name}: dense accumulator output shift must be non-negative, got {config.shift}.')
         if config.act is not None:
             act = config.act
             core_format = 'int16' if act.wide else act.rows_format
-            check_horner_params(node.name, act.activation, core_format, act.frac_in, act.degree, act.shift)
+            check_horner_params(
+                node.name, act.activation, core_format, act.frac_in, act.degree, act.shift, device.generation
+            )
 
     def build_ports(self, node: OpNode, config: DenseConfig):
         cas_length = int(config.parallelism.cas_length)

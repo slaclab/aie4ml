@@ -34,6 +34,9 @@ from .precision_model import (
     min_frac_for,
     out_q_for,
     usq_shift_for,
+    max_frac_for,
+    pinned_frac,
+    RANGE,
 )
 from .resolver import ACT_FN_IDS
 
@@ -107,18 +110,34 @@ def horner_params(name: str, activation: str, in_storage, out_storage, requested
             'degree or the lut method'
         )
     degree = int(requested_degree) if requested_degree is not None else min(DEFAULT_DEGREE, cap)
-    if acc32_overflows(activation, dtype_str, frac_in, degree):
-        raise ConfigRefused(
-            f'{name}: horner degree {degree} of {activation!r} at input frac {frac_in} ({dtype_str}) overflows the '
-            '32-bit accumulator (the first product c0*x + c1 exceeds 2**31) -- use degree >= 2 or the lut method'
-        )
     out_q = out_q_for(activation, dtype_str, frac_in, degree)
     return HornerParams(ACT_FN_IDS[activation], METHOD_HORNER, degree, frac_in, out_q, out_q - int(out_storage.frac))
 
 
-def check_horner_params(name: str, activation: str, dtype_str: str, frac_in: int, degree: int, shift: int) -> None:
-    """Refuse a degree over the measured cap, an odd-form input frac below its minimum, or a
-    negative output shift (the standalone and the fused path alike)."""
+def check_frac_range(name: str, activation: str, dtype_str: str, frac_in: int, wide: bool = False) -> None:
+    """THE FRAC RULE (user decision 2026-12-16): the input format must hold the fit range [-RANGE, RANGE), i.e.
+    frac <= mag - log2(RANGE) (precision_model.max_frac_for). `dtype_str`/`frac_in` are the core's (int16 at
+    frac + 8 for an int8 tensor, `wide`). One rule for both methods and both generations; twin of the
+    static_assert in Act::Poly_Eval / Act::Bounded_Lut / Act::Residual_Lut and of act_model.max_frac_for."""
+    top = max_frac_for(activation, dtype_str)
+    if frac_in <= top:
+        return
+    top_i = int(top)
+    tensor = f' (frac {top_i - lut_model.WIDEN_BITS} on the int8 tensor)' if wide else ''
+    raise ConfigRefused(
+        f'{name}: {activation!r} at input frac {frac_in} ({dtype_str}) leaves fewer integer bits than its range '
+        f'[-{RANGE[activation]}, {RANGE[activation]}) needs -- at most frac {top_i}{tensor}; the activation would '
+        f"only see the centre of its domain. Lower the producer's output frac, or set act_precision 'auto' to "
+        'have it chosen'
+    )
+
+
+def check_horner_params(
+    name: str, activation: str, dtype_str: str, frac_in: int, degree: int, shift: int, generation: str = 'AIE-ML'
+) -> None:
+    """Refuse an input frac above the frac rule, a degree over the measured cap, an odd-form input frac below
+    its minimum, an acc32 overflow, or a negative output shift (the standalone and the fused path alike)."""
+    check_frac_range(name, activation, dtype_str, frac_in, wide=False)
     cap = max_degree_for(activation, dtype_str, frac_in)
     if degree > cap:
         raise ConfigRefused(
@@ -126,7 +145,7 @@ def check_horner_params(name: str, activation: str, dtype_str: str, frac_in: int
             f'{cap} for {activation!r} at frac {frac_in} ({dtype_str}) -- use a lower '
             'degree or the lut method'
         )
-    if acc32_overflows(activation, dtype_str, frac_in, degree):
+    if acc32_overflows(activation, dtype_str, frac_in, degree, generation):
         raise ConfigRefused(
             f'{name}: horner degree {degree} of {activation!r} at input frac {frac_in} ({dtype_str}) overflows the '
             '32-bit accumulator (the first product c0*x + c1 exceeds 2**31) -- use degree >= 2 or the lut method'
@@ -301,13 +320,16 @@ class ActivationHornerOpImplVariant(OpImplVariant):
             stack_bytes=HORNER_STACK_BYTES,
         )
 
-    def validate_config(self, node: OpNode, config: ActivationConfig, _device) -> None:
+    def validate_config(self, node: OpNode, config: ActivationConfig, device) -> None:
         activation = str(node.metadata.get('activation', '')).lower()
         dtype_str = config.precision['lhs'].format
         frac_in = int(config.precision['lhs'].frac)
         if config.wide:
             dtype_str, frac_in = 'int16', frac_in + lut_model.WIDEN_BITS
-        check_horner_params(node.name, activation, dtype_str, frac_in, config.flags.degree, config.shift)
+        check_frac_range(node.name, activation, dtype_str, frac_in, wide=config.wide)
+        check_horner_params(
+            node.name, activation, dtype_str, frac_in, config.flags.degree, config.shift, device.generation
+        )
 
         elements = int(math.prod(config.io_views[input_tensor_for_role(node, 'lhs').name].tile))
         if elements % int(config.vec_size):
@@ -437,13 +459,9 @@ class ActivationLutOpImplVariant(ActivationHornerOpImplVariant):
                 f'{node.name}: lut_size {size} is below the minimum: at least {lo} for {activation} {table_dtype}'
             )
 
-        top_frac = lut_model.max_frac(activation, table_dtype)
-        if top_frac is not None and table_frac > top_frac:
-            raise ConfigRefused(
-                f'{node.name}: {activation} lut at frac {table_frac} ({table_dtype}) cannot hold max(x, 0) up to its '
-                f'range {lut_model.RANGE[activation]}: at most frac {top_frac}'
-                + (f' ({top_frac - lut_model.WIDEN_BITS} on the int8 tensor)' if wide else '')
-            )
+        # the frac rule: the format must hold [-RANGE, RANGE) (it also covers the residual tables' own bound,
+        # lut_model.max_frac: max(x, 0) up to RANGE at the table's frac)
+        check_frac_range(node.name, activation, table_dtype, table_frac, wide=wide)
 
         table = lut_model.make_table(activation, table_dtype, table_frac, size)
 

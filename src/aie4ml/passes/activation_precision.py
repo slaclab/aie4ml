@@ -14,7 +14,9 @@ from ..op_impls.families.activation.precision_model import (
     AMAX,
     ODD_FORM,
     max_degree_for,
+    min_frac_for,
     out_q_for,
+    pinned_frac,
     usq_shift_for,
 )
 from ..op_impls.utils.precision import resolve_exact_storage_dtype
@@ -23,12 +25,27 @@ from .base import AIEPass
 log = logging.getLogger(__name__)
 
 
-class ResolveActivationPrecision(AIEPass):
-    """Give an activation whose output precision is left 'auto' the precision its Horner kernel produces: the input's
-    width, frac = out_q at the degree in use, shift 0. A user-set precision is kept; `act_precision` overrides either.
+#: Producers whose output rounding is derived from their output tensor's precision (resolve_accumulator_output_shift),
+#: so an automatic activation may choose the frac of the tensor they hand it.
+_AUTO_INPUT_PRODUCERS = frozenset({'dense', 'conv2d'})
 
-    Runs before FuseOps, so a fused and a standalone activation both see the derived precision. A config the
-    activation family would refuse is left alone, and Resolve refuses it with its own message."""
+
+class ResolveActivationPrecision(AIEPass):
+    """Give an activation whose precision is left 'auto' the precision its kernel wants, on BOTH sides:
+
+    * input: the tensor it reads is set to the function's pinned frac (precision_model.pinned_frac: the finest
+      resolution that still holds the fit range [-RANGE, RANGE), int8 tensors at pinned - 8), when that tensor
+      comes from a Dense or Conv2D and feeds only this activation -- the producer then rounds straight into
+      that format (its accumulator output shift follows the tensor's precision), so nothing is sandwiched
+      between the two kernels. This is the automatic mode of the frac rule (user decision 2026-12-16): the user
+      does not choose the frac, the compiler does. A tensor from any other producer, with other consumers, or
+      that is a graph output keeps its frac and the frac rule refuses it if it is too fine.
+    * output: the precision its Horner kernel produces (the input's width, frac = out_q at the degree in use,
+      shift 0), or the table's entry frac for the LUT method.
+
+    A user-set precision is kept; `act_precision` overrides either. Runs before FuseOps, so a fused and a
+    standalone activation both see the derived precision. A config the activation family would refuse is left
+    alone, and Resolve refuses it with its own message."""
 
     def __init__(self):
         self.name = 'resolve_activation_precision'
@@ -47,6 +64,17 @@ class ResolveActivationPrecision(AIEPass):
 
             in_tv = input_tensor_for_role(node, 'lhs')
             storage = resolve_exact_storage_dtype(in_tv.precision, namespace='lhs', layer_name=node.name)
+            if storage.format in ('int8', 'int16', 'int32') and self._owns_input(ctx, in_tv):
+                want = self._auto_input_frac(fn, storage.format, in_tv.producer)
+                if want is not None and int(storage.frac) != want:
+                    in_tv.precision = dataclasses.replace(in_tv.precision, frac=want)
+                    storage = resolve_exact_storage_dtype(in_tv.precision, namespace='lhs', layer_name=node.name)
+                    changed = True
+                    log.info(
+                        f'activation {node.name}: input precision set to ap_fixed<{storage.width},'
+                        f'{storage.width - want}> (pinned frac {want} of {fn!r}; the producer '
+                        f'{in_tv.producer.name} rounds into it)'
+                    )
             if str(node.directives.get('method') or '').lower() == 'lut':
                 # The table fixes the output frac (lut_model.entry_frac); the Horner branch below never applies.
                 if fn in lut_model.TABLE_FNS and storage.format in ('int8', 'int16', 'int32'):
@@ -90,3 +118,39 @@ class ResolveActivationPrecision(AIEPass):
                 )
 
         return changed
+
+    @staticmethod
+    def _auto_input_frac(fn: str, fmt: str, producer):
+        """The frac the automatic mode gives the activation's input tensor: the function's pinned frac on the core
+        (int8 tensors at pinned - 8), no finer than the producer can round into (its accumulator sits at
+        lhs frac + rhs frac, and the output shift must stay >= 0), and no coarser than the odd-form minimum of
+        tanh/sigmoid. None where no frac satisfies all three (the frac rule then speaks at Resolve)."""
+        wide = fmt == 'int8'
+        core = 'int16' if wide else fmt
+        widen = lut_model.WIDEN_BITS if wide else 0
+        want = pinned_frac(fn, core) - widen
+        try:
+            lhs = resolve_exact_storage_dtype(
+                input_tensor_for_role(producer, 'lhs').precision, namespace='lhs', layer_name=producer.name
+            )
+            rhs = resolve_exact_storage_dtype(
+                input_tensor_for_role(producer, 'rhs').precision, namespace='rhs', layer_name=producer.name
+            )
+            reach = int(lhs.frac) + int(rhs.frac)
+        except Exception:  # noqa: BLE001 (a producer without the two roles keeps the pinned frac)
+            reach = want
+        want = min(want, reach)
+        if fn in ODD_FORM and want + widen < min_frac_for(fn, core):
+            return None
+        return want
+
+    @staticmethod
+    def _owns_input(ctx, in_tv) -> bool:
+        """True where the activation may choose the frac of its input tensor: a Dense/Conv2D output that feeds only
+        this activation and is not a graph output."""
+        producer = in_tv.producer
+        if producer is None or producer.op_type not in _AUTO_INPUT_PRODUCERS:
+            return False
+        if len(in_tv.consumers) != 1 or in_tv.name in ctx.ir.logical.output_tensor_names:
+            return False
+        return True

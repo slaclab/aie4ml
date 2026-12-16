@@ -224,7 +224,11 @@ namespace Act {
             // range to begin with).
             constexpr long long max_code =
                 (1ll << (8 * (int)sizeof(typename Inner::type) - 1)) - 1;
-            constexpr T MAXV = (T)max_code / (T)(1ll << Inner::frac);
+            // The division is done in float: bfloat16's operator/ is not constexpr in the AIE-ML compiler
+            // ("constexpr variable 'MAXV' must be initialized by a constant expression"; only the hardware core
+            // build hits it, x86sim compiles it). The bfloat16 conversion of the exact float quotient is the same.
+            constexpr float MAXVF = (float)max_code / (float)(1ll << Inner::frac);
+            const T MAXV = (T)MAXVF;
             const V xc = aie::min(aie::max(x, (T)(-MAXV)), (T)MAXV);
             const IVec code = aie::to_fixed<typename Inner::type>(xc, Inner::frac);
             const IVec out_code = apply_horner<Inner, IVec>(code);

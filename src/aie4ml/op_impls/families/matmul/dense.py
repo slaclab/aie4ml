@@ -41,6 +41,7 @@ from ...utils.precision import (
 )
 from ..activation import accuracy, lut_model
 from ..activation.activation import WideStorage, check_act_format, check_horner_params, horner_params
+from ..activation.precision_model import FLOAT_FORMATS
 from .common import (
     bitwidths_supported,
     check_register_transpose,
@@ -71,6 +72,11 @@ def resolve_fused_horner(node: OpNode, device, fused_act, output_storage) -> Tup
             f'{node.name}: a fused {fused_act.activation} runs on AIE and AIE-ML only, not {device.generation}.'
         )
     rows = resolve_exact_storage_dtype(fused_act.input_precision, namespace='rows', layer_name=node.name)
+    if rows.format in FLOAT_FORMATS:
+        raise ConfigRefused(
+            f'{node.name}: a {rows.format} {fused_act.activation} is not fused; it runs as its own kernel '
+            '(set fuse_activation false)'
+        )
     check_act_format(node.name, rows.format, device.generation, 'horner')
     wide = rows.format == 'int8'  # int8 rows run through the int16 Horner core, as the standalone kernel does
     core_in = WideStorage('int16', int(rows.frac) + lut_model.WIDEN_BITS) if wide else rows

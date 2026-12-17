@@ -145,6 +145,66 @@ FIT_ERROR = {
     },
 }
 
+#: FP32_HORNER_ROUNDING[fn][degree] = the rounding error of the float32 Horner chain itself (Act::apply_horner_fp32,
+#: gen1 native float32), on top of FIT_ERROR: Higham's bound gamma_2n * sum_k |c_k| RANGE^k with gamma_2n = 2n * 2^-24.
+#: The partial sums grow with the degree (tanh degree 13 reaches ~173 at x = +/-4), so at the cap this is ~20 output
+#: ulp and a bound of FIT_ERROR + ulp alone is 0.1 % too tight (ERR-034). Measured chain rounding is 10-40x below
+#: these values. bfloat16 Horner runs the int16 core and does not use this. Same source and drift caveat as FIT_ERROR.
+FP32_HORNER_ROUNDING = {
+    'tanh': {
+        1: 1.7e-07,
+        2: 3.39e-07,
+        3: 1.44e-06,
+        4: 1.92e-06,
+        5: 6.28e-06,
+        6: 7.53e-06,
+        7: 2.32e-05,
+        8: 2.65e-05,
+        9: 7.95e-05,
+        10: 8.83e-05,
+        11: 2.61e-04,
+        12: 2.85e-04,
+        13: 8.33e-04,
+    },
+    'sigmoid': {
+        1: 1.44e-07,
+        2: 2.89e-07,
+        3: 9.0e-07,
+        4: 1.2e-06,
+        5: 3.44e-06,
+        6: 4.12e-06,
+        7: 1.2e-05,
+        8: 1.37e-05,
+        9: 4.03e-05,
+    },
+    'gelu': {
+        1: 3.5e-07,
+        2: 1.03e-06,
+        3: 1.54e-06,
+        4: 3.66e-06,
+        5: 4.58e-06,
+        6: 1.11e-05,
+        7: 1.3e-05,
+        8: 3.08e-05,
+        9: 3.46e-05,
+        10: 7.63e-05,
+        11: 8.39e-05,
+        12: 1.68e-04,
+        13: 1.82e-04,
+    },
+    'elu': {
+        1: 7.5e-07,
+        2: 2.06e-06,
+        3: 3.62e-06,
+        4: 7.01e-06,
+        5: 1.13e-05,
+        6: 2.1e-05,
+        7: 3.65e-05,
+        8: 6.75e-05,
+        9: 1.31e-04,
+    },
+}
+
 
 def magnitude_bits(dtype: str) -> int:
     """Bits of magnitude, i.e. excluding the sign. Twin of the reference model's magnitude_bits,
@@ -279,6 +339,33 @@ def max_frac_for(fn: str, dtype: str) -> float:
     if fn in NO_TABLE:
         return float('inf')
     return pinned_frac(fn, dtype)
+
+
+# ---------------------------------------------------------------------------
+# Float formats: float32 on AIE (native fp32 Horner and LUT), bfloat16 on AIE-ML (bare bfloat16 LUT; Horner is
+# sugar for Act::Cast<Q<int16, bf16_cast_frac>, bfloat16>, i.e. the int16 kernel behind a convert).
+# ---------------------------------------------------------------------------
+#: Float activation formats. The value carries its own scale: there is no frac and no out_q.
+FLOAT_FORMATS = frozenset({'float32', 'bfloat16'})
+
+
+def bf16_cast_frac(fn: str) -> int:
+    """The frac of the int16 core a bfloat16 Horner runs at: 15 - log2(RANGE) (tanh/gelu 13, sigmoid/elu 12).
+    Twin of Act::bf16_cast_frac (horner_fmt)."""
+    return 15 - log2_range(fn)
+
+
+def float_max_degree(fn: str, dtype: str) -> float:
+    """The highest Horner degree Act:: accepts for a float format. float32 is native (mag 31): the by-range cap,
+    13 for tanh/gelu, 9 for sigmoid/elu. bfloat16 is the int16 kernel at bf16_cast_frac: tanh 9, sigmoid 7,
+    gelu 7, elu 5. inf for relu/linear."""
+    if fn in NO_TABLE:
+        return float('inf')
+    if dtype == 'float32':
+        return poly_max_degree(fn, 31, 0)
+    if dtype == 'bfloat16':
+        return poly_max_degree(fn, 15, bf16_cast_frac(fn))
+    raise ValueError(f'precision_model: {dtype!r} is not a float format ({sorted(FLOAT_FORMATS)})')
 
 
 def frac_fits_range(fn: str, dtype: str, frac: int) -> bool:

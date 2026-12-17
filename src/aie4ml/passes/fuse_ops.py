@@ -223,7 +223,8 @@ def _fuse_residual(graph, add) -> bool:
 
 def _same_horner_storage(name, rows, out) -> bool:
     """Whether the rows and the output resolve to one Horner-capable storage format (int16 or int32; int8 runs through
-    the int16 core, a gen1 path the Dense refuses on other devices)."""
+    the int16 core, a gen1 path the Dense refuses on other devices). A float activation is never fused: it runs as
+    its own kernel."""
     try:
         rows_fmt = resolve_exact_storage_dtype(rows, namespace='lhs', layer_name=name).format
         out_fmt = resolve_exact_storage_dtype(out, namespace='lhs', layer_name=name).format

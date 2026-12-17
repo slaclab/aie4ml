@@ -185,7 +185,8 @@ def _write_values(stream, values, vals_per_line):
             stream.write('\n')
         elif idx:
             stream.write(' ')
-        stream.write(f'{float(value):e}' if is_float else str(int(value)))
+        # 9 significant digits (.8e) round-trip every float32; plain ':e' keeps 7 and moved inputs by up to 6 ulp.
+        stream.write(f'{float(value):.8e}' if is_float else str(int(value)))
 
     stream.write('\n')
 

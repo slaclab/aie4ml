@@ -127,16 +127,19 @@ def test_horner_params_degree_above_table_is_config_refused():
 @pytest.mark.parametrize('generation', ['AIE', 'AIE-ML'])
 def test_check_act_format_refuses_unsupported(dtype, generation):
     """int8 and int16 are the activation input formats on either generation (int8 through the int16 kernels); int32
-    is refused, as aie4ml writes no int32 tensor (user decision 2026-12-16)."""
+    is refused, as aie4ml writes no int32 tensor (user decision 2026-12-16). Each generation also takes its own float
+    (float32 on AIE, bfloat16 on AIE-ML, F-001 P1) and refuses the other one by name."""
     from aie4ml.errors import ConfigRefused
     from aie4ml.op_impls.families.activation.activation import check_act_format
 
-    if dtype == 'int8':
+    own_float = {'AIE': 'float32', 'AIE-ML': 'bfloat16'}[generation]
+    if dtype in ('int8', own_float):
         for method in ('horner', 'lut'):
             check_act_format('act', dtype, generation, method)
         return
+    match = 'is not supported on' if dtype in ('float32', 'bfloat16') else f'supported: {own_float}, int16, int8'
     for method in ('horner', 'lut'):
-        with pytest.raises(ConfigRefused, match='supported: int16, int8'):
+        with pytest.raises(ConfigRefused, match=match):
             check_act_format('act', dtype, generation, method)
 
 

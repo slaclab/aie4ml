@@ -24,6 +24,8 @@ struct {{L.struct_name}} {
   static constexpr int ACT_LUT_STACK_BANK = {{P.lut_stack_bank}};
   // wide: an int8 tensor computed through the int16 table (act type Q<int16, frac + 8>); the kernel widens in, narrows out
   static constexpr int ACT_WIDE = {{ 1 if P.wide else 0 }};
+  // float: a float32 (AIE) or bfloat16 (AIE-ML) tensor; the Act:: type is the bare float type, ACT_FRAC_IN is 0
+  static constexpr int ACT_FLOAT = {{ 1 if P.precision.lhs.format in ('float32', 'bfloat16') else 0 }};
   static constexpr int ACT_FRAC_IN = {{ P.precision.lhs.frac + (8 if P.wide else 0) }};
   static constexpr int ACT_FRAC_OUT = {{ P.precision.output.frac }};
 {% if P.lut_tables | length == 1 %}

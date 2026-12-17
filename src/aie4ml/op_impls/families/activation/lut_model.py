@@ -1,9 +1,9 @@
 """Lookup-table model for the table-driven activation kernels (Act:: in activation_functions.hh).
 
-numpy and the standard library only. Covers the integer path of tanh, sigmoid, gelu and elu:
-the table entries, their stored bit patterns, the in-memory layout for a device with or
-without a vector lookup, the size caps imposed by the device's bank, and the integer model
-of the index and the residual add.
+numpy, ml_dtypes and the standard library. Covers tanh, sigmoid, gelu and elu: the table entries, their stored
+bit patterns, the in-memory layout for a device with or without a vector lookup, the size caps imposed by the
+device's bank, and the model of the index and the residual add -- integer (int16/int32 codes) and float
+(float32 on AIE, bfloat16 on AIE-ML: the value carries its own scale, there is no frac).
 
 The sibling precision_model module supplies the range, residual and width tables.
 """
@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 
+import ml_dtypes
 import numpy as np
 
 from .precision_model import RANGE, RESIDUAL, WIDTH
@@ -21,8 +22,13 @@ TABLE_FNS = ('tanh', 'sigmoid', 'gelu', 'elu')
 #: Functions whose table covers only the non-negative half (the index is abs(x)).
 FOLDED = frozenset({'gelu'})
 
+#: Float table formats: the entries are values, not codes, and the index is x * size / span (no frac).
+FLOAT_TABLE = frozenset({'float32', 'bfloat16'})
 #: Stored width in bytes of one table entry.
-STORE_BYTES = {'int16': 2, 'int32': 4}
+STORE_BYTES = {'int16': 2, 'int32': 4, 'bfloat16': 2, 'float32': 4}
+#: Act::BANK_BYTES: the header asserts 2 * size * stored <= this on both generations (max_size_bankable), which is
+#: the binding cap for a float table (a float has no addressability limit).
+ACT_BANK_BYTES = 16384
 #: Smallest table, in bytes, that one vector lookup fetch can read without running past the end.
 MIN_TABLE_BYTES = 32
 #: Default table sizes (the Act:: alias defaults).
@@ -60,15 +66,27 @@ def bucket_centres(fn, size):
 
 
 def index_shift(dtype, frac, fn, size):
-    """Right shift that maps an integer code onto a table index (fixed-point input)."""
+    """Integer input: right shift that maps a code onto a table index.
+
+    Float input: the power of two the value is multiplied by (x * 2^s, s = log2(size / span)).
+    """
     r = RANGE[fn]
     span = r if fn in FOLDED else 2 * r
-    s = int(np.log2(size // span))
+    ratio = size // span
+    if size % span or ratio < 1 or ratio & (ratio - 1):
+        raise ValueError(
+            f'{fn} table size {size} is not a power-of-two multiple of its input span {span}: no index shift exists'
+        )
+    s = ratio.bit_length() - 1
+    if dtype in FLOAT_TABLE:
+        return s
     return frac - s
 
 
 def entry_frac(dtype, frac, fn):
-    """Fractional bits of the stored table entries."""
+    """Fractional bits of the stored table entries (0 for a float table: the entries are values)."""
+    if dtype in FLOAT_TABLE:
+        return 0
     if fn in RESIDUAL:
         return frac
     return WIDTH[dtype] - 2
@@ -80,12 +98,16 @@ def index_bias(fn, size):
 
 
 def make_table(fn, dtype, frac, size):
-    """Table entries as int64 integers at the entry fractional width.
+    """Table entries: int64 integers at the entry fractional width, or float32 / bfloat16 values.
 
-    Raises ValueError when an entry does not fit the storage width.
+    Raises ValueError when an integer entry does not fit the storage width.
     """
     c = bucket_centres(fn, size)
     vals = residual_value(fn, c) if fn in RESIDUAL else fn_value(fn, c)
+    if dtype == 'bfloat16':
+        return np.asarray(vals, dtype=ml_dtypes.bfloat16)
+    if dtype == 'float32':
+        return np.asarray(vals, dtype=np.float32)
     ef = entry_frac(dtype, frac, fn)
     lim = 1 << (WIDTH[dtype] - 1)
     q = np.rint(vals * 2.0**ef)
@@ -98,7 +120,13 @@ def make_table(fn, dtype, frac, size):
 
 
 def stored(table, dtype):
-    """Two's-complement bit patterns of the entries, as the unsigned storage type."""
+    """Bit patterns of the entries as the unsigned storage type: two's complement for an integer
+    table, the IEEE / bfloat16 bits for a float table (adf prints float parameters too coarsely,
+    so a float table travels as its bits)."""
+    if dtype == 'bfloat16':
+        return np.asarray(table, dtype=ml_dtypes.bfloat16).view(np.uint16)
+    if dtype == 'float32':
+        return np.asarray(table, dtype=np.float32).view(np.uint32)
     width = WIDTH[dtype]
     mask = (1 << width) - 1
     unsigned = np.uint16 if width == 16 else np.uint32
@@ -131,9 +159,15 @@ def index_span(fn):
 
 
 def max_size(fn, dtype, frac, bank_bytes, lookup_bank_bits):
-    """Largest table size that fits the device, indexes the input and is addressable."""
+    """Largest table size that fits the device, indexes the input and is addressable.
+
+    A float table has no addressability or shift limit; it is capped by the device bank and by the
+    header's own bank assert (2 * size * stored <= ACT_BANK_BYTES, on both generations).
+    """
     bankable = bank_bytes // (table_copies(lookup_bank_bits) * STORE_BYTES[dtype])
     bankable = 1 << (bankable.bit_length() - 1)
+    if dtype in FLOAT_TABLE:
+        return int(min(bankable, ACT_BANK_BYTES // (2 * STORE_BYTES[dtype])))
     addressable = 1 << WIDTH[dtype]
     by_shift = index_span(fn) * (2**frac)
     return int(min(bankable, addressable, by_shift))
@@ -144,7 +178,7 @@ def max_frac(fn, dtype):
 
     The residual output is max(x, 0) + table(x) at the input's own frac, so the type must hold max(x, 0) up to the
     function's range: RANGE << frac <= 2^(width - 1) (the static_assert in Act::Residual_Lut)."""
-    if fn not in RESIDUAL:
+    if fn not in RESIDUAL or dtype in FLOAT_TABLE:
         return None
     return WIDTH[dtype] - 1 - int(math.log2(RANGE[fn]))
 
@@ -165,6 +199,8 @@ def model(fn, dtype, frac, size, codes):
     The folded index is abs() of the code after widening to int64. The index is clipped to the
     table, which is the saturation of the vector lookup.
     """
+    if dtype in FLOAT_TABLE:
+        return model_float(fn, dtype, size, codes)
     codes = np.asarray(codes, dtype=np.int64)
     table = make_table(fn, dtype, frac, size)
     sh = index_shift(dtype, frac, fn, size)
@@ -178,6 +214,41 @@ def model(fn, dtype, frac, size, codes):
         if out.min() < -lim or out.max() > lim - 1:
             raise ValueError(f'{fn}/{dtype}: residual sum leaves int{WIDTH[dtype]}')
     return out
+
+
+def bf16_narrow(v):
+    """float32 -> bfloat16 rounding half away from zero (symmetric_inf, the mode the LUT kernel sets).
+
+    The add of a bfloat16 residual goes through the float accumulator and is narrowed back this way.
+    """
+    bits = np.asarray(v, dtype=np.float32).view(np.uint32)
+    out = (bits + np.uint32(0x8000)) >> np.uint32(16)
+    return out.astype(np.uint16).view(ml_dtypes.bfloat16)
+
+
+def model_float(fn, dtype, size, x):
+    """Float path of the kernel: index from the value, table lookup, residual add.
+
+    bfloat16 (AIE-ML): the index is floor(x * 2^s) (bfloat16_to_int floors), the residual add is a
+    float32 sum narrowed by bf16_narrow. float32 (AIE): the index rounds half to even
+    (aie::to_fixed), the residual add is a plain float32 add. Returns values of the input dtype.
+    Measured bit-exact against x86sim in the project's test/act_model.py, which this follows.
+    """
+    np_t = ml_dtypes.bfloat16 if dtype == 'bfloat16' else np.float32
+    xv = np.asarray(x, dtype=np_t).astype(np.float64)
+    table = make_table(fn, dtype, 0, size)
+    sh = index_shift(dtype, 0, fn, size)
+    bias = index_bias(fn, size)
+    scaled = (np.abs(xv) if fn in FOLDED else xv) * 2.0**sh
+    scaled = np.clip(scaled, -float(bias) - 1.0, float(size - bias) + 1.0)
+    rounded = np.floor(scaled) if dtype == 'bfloat16' else np.round(scaled)
+    idx = np.clip(rounded.astype(np.int64) + bias, 0, size - 1)
+    t = table[idx]
+    if fn not in RESIDUAL:
+        return t
+    lin = np.maximum(xv, 0.0).astype(np.float32)
+    total = lin + t.astype(np.float32)
+    return bf16_narrow(total) if dtype == 'bfloat16' else total
 
 
 #: An int8 activation runs through the int16 table kernel: the code is widened by this many bits

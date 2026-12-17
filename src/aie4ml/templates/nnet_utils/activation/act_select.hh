@@ -17,6 +17,11 @@ constexpr bool out_q_matches() {
     else return true;  // Act::Simple (relu/linear): no out_q member
 }
 
+// The Act:: format of the kernel's input: Q<T, FRAC> for an integer tensor, the bare type for a float one
+// (float on AIE, bfloat16 on AIE-ML -- a float value carries its own scale, there is no frac).
+template<typename T, int FRAC, bool FLOAT> struct act_format { using type = Act::Q<T, FRAC>; };
+template<typename T, int FRAC> struct act_format<T, FRAC, true> { using type = T; };
+
 template<int FN, typename Q, int METHOD, int DEGREE> struct act_select;
 template<typename Q, int METHOD, int DEGREE> struct act_select<Act::relu,    Q, METHOD, DEGREE> { using type = Act::Relu<Q, METHOD, DEGREE>; };
 template<typename Q, int METHOD, int DEGREE> struct act_select<Act::tanh,    Q, METHOD, DEGREE> { using type = Act::Tanh<Q, METHOD, DEGREE>; };

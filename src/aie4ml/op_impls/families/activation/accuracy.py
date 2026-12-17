@@ -6,6 +6,10 @@ and the warning names the error and the best setting available instead. Auto mod
 Horner: the fit error (precision_model.FIT_ERROR) plus one output LSB for the rounding of the chain and the output.
 That is an estimate; aie4ml has no integer model of the chain. LUT: exact. lut_model replicates the kernel's integer
 path, so the error is measured over every input code inside the fit range.
+
+Float (float32 on AIE, bfloat16 on AIE-ML): report_float logs the error at info level only. A float output has no
+LSB to measure against, so there is no warning. Horner: the fit error. LUT: exact over every bfloat16 value in the
+fit range, or a 2^17-point float32 grid.
 """
 
 from __future__ import annotations
@@ -18,7 +22,7 @@ from typing import List, Optional
 import numpy as np
 
 from . import lut_model
-from .precision_model import FIT_ERROR, RANGE, max_degree_for
+from .precision_model import FIT_ERROR, RANGE, float_max_degree, max_degree_for
 
 #: Above this many output LSB the activation's low output bits carry the method's error, not the function: warn.
 WARN_LSB = 8
@@ -116,5 +120,41 @@ def report(
     log.warning(
         f'{head}, above {WARN_LSB} LSB, so the low output bits are the method error, not {fn}{best}. '
         f'At output frac {honest} or lower {"the best of these" if better else "it"} is within {WARN_LSB} LSB.'
+    )
+    return this
+
+
+def lut_error_float(fn: str, dtype: str, size: int) -> float:
+    """Max error of a float LUT over [-RANGE, RANGE]: every bfloat16 value there, or a dense float32 grid."""
+    r = float(RANGE[fn])
+    if dtype == 'bfloat16':
+        # every bfloat16 bit pattern, as the float32 it widens to (exact)
+        x = (np.arange(1 << 16, dtype=np.uint32) << np.uint32(16)).view(np.float32)
+        x = x[np.isfinite(x)]
+        x = x[np.abs(x) <= r].astype(np.float64)
+    else:
+        x = np.linspace(-r, r, (1 << 17) + 1).astype(np.float32).astype(np.float64)
+    y = np.asarray(lut_model.model(fn, dtype, 0, size, x), dtype=np.float64)
+    return float(np.abs(y - lut_model.fn_value(fn, x)).max())
+
+
+def report_float(
+    name: str, fn: str, dtype: str, device, *, degree: Optional[int] = None, size: Optional[int] = None
+) -> Estimate:
+    """Log the error of a float activation (info only) next to the most accurate setting, and return it."""
+    if fn not in FIT_ERROR:
+        return Estimate('', 0.0, True)
+    if size is not None:
+        this = Estimate(f'lut size {size}', lut_error_float(fn, dtype, size), True)
+        best_size = lut_model.max_size(fn, dtype, 0, int(device.bank_mem_bytes), device.lookup_bank_bits)
+        best = Estimate(f'lut size {best_size}', lut_error_float(fn, dtype, best_size), True)
+    else:
+        this = Estimate(f'horner degree {degree}', FIT_ERROR[fn].get(degree, float('nan')), False)
+        top = int(float_max_degree(fn, dtype))
+        best = Estimate(f'horner degree {top}', FIT_ERROR[fn][top], False)
+    tail = '' if best.error >= this.error else f'; {best.setting} -> {best.error:.3g}'
+    log.info(
+        f'{name}: {fn} {this.setting} ({dtype}): {"max" if this.exact else "fit"} error {this.error:.3g} '
+        f'on [-{RANGE[fn]}, {RANGE[fn]}]{tail}'
     )
     return this

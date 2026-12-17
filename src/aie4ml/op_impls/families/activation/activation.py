@@ -27,9 +27,11 @@ from ..elementwise.common import elementwise_vec_size
 from . import accuracy, lut_model
 from .config import ActivationConfig, ActivationFlags
 from .precision_model import (
+    FLOAT_FORMATS,
     ODD_FORM,
     RANGE,
     acc32_overflows,
+    float_max_degree,
     frac_u_for,
     max_degree_for,
     max_frac_for,
@@ -62,14 +64,28 @@ DEFAULT_DEGREE = 7
 #: int8 and int16 only (user decision 2026-12-16): aie4ml's models use no int32 tensor on either generation. A layer
 #: can still be configured to write one (a Dense with an ap_fixed<32,...> result); an activation reading it is refused
 #: here, by name. The Act:: headers still build int32 and their compile-time guards cover it.
+#: Float: float32 on AIE (native fp32 Horner, gathered fp32 table), bfloat16 on AIE-ML (Horner through the int16 core,
+#: bfloat16 table). Standalone only -- a float activation is not fused into its producer.
 ACT_FORMATS = {
-    'AIE': {'int16': ('horner', 'lut'), 'int8': ('horner', 'lut')},
-    'AIE-ML': {'int16': ('horner', 'lut'), 'int8': ('horner', 'lut')},
+    'AIE': {'int16': ('horner', 'lut'), 'int8': ('horner', 'lut'), 'float32': ('horner', 'lut')},
+    'AIE-ML': {'int16': ('horner', 'lut'), 'int8': ('horner', 'lut'), 'bfloat16': ('horner', 'lut')},
+}
+
+#: Float formats refused by name, per generation, with the reason.
+FLOAT_REFUSED = {
+    'AIE-ML': {
+        'float32': 'the Act:: kernels refuse native float32 on AIE-ML (its fp32 Horner and table paths are '
+        'unverified there); use bfloat16 on AIE-ML'
+    },
+    'AIE': {'bfloat16': 'AIE (gen1) has no bfloat16 vector type; use float32 on AIE'},
 }
 
 
 def check_act_format(name: str, fmt: str, generation: str, method: str = 'horner') -> None:
     """Refuse an activation input format that `method` does not support on `generation`."""
+    reason = FLOAT_REFUSED.get(generation, {}).get(fmt)
+    if reason is not None:
+        raise ConfigRefused(f'{name}: a {fmt} activation is not supported on {generation}: {reason}')
     supported = sorted(f for f, methods in ACT_FORMATS[generation].items() if method in methods)
     if fmt not in supported:
         raise ConfigRefused(
@@ -114,6 +130,26 @@ def horner_params(name: str, activation: str, in_storage, out_storage, requested
     degree = int(requested_degree) if requested_degree is not None else min(DEFAULT_DEGREE, cap)
     out_q = out_q_for(activation, dtype_str, frac_in, degree)
     return HornerParams(ACT_FN_IDS[activation], METHOD_HORNER, degree, frac_in, out_q, out_q - int(out_storage.frac))
+
+
+def check_float_output(name: str, in_storage, out_storage) -> None:
+    """A float activation writes its input's float format (the kernel has no conversion on its output)."""
+    if out_storage.format != in_storage.format:
+        raise ConfigRefused(
+            f'{name}: a {in_storage.format} activation writes {in_storage.format}, not {out_storage.format}; '
+            "set that precision or leave it 'auto'"
+        )
+
+
+def float_degree(name: str, activation: str, fmt: str, requested_degree) -> int:
+    """Horner degree of a float activation: the request, refused above the cap, or min(DEFAULT_DEGREE, cap)."""
+    cap = float_max_degree(activation, fmt)
+    if requested_degree is not None and int(requested_degree) > cap:
+        raise ConfigRefused(
+            f'{name}: horner degree {requested_degree} exceeds the measured cap {cap} for {activation!r} at {fmt} '
+            '-- use a lower degree or the lut method'
+        )
+    return int(requested_degree) if requested_degree is not None else int(min(DEFAULT_DEGREE, cap))
 
 
 def check_frac_range(name: str, activation: str, dtype_str: str, frac_in: int, wide: bool = False) -> None:
@@ -276,6 +312,8 @@ class ActivationHornerOpImplVariant(OpImplVariant):
             'output': resolve_exact_storage_dtype(out_tensor.precision, namespace='output', layer_name=node.name),
         }
         check_act_format(node.name, precision['lhs'].format, device.generation, 'horner')
+        if precision['lhs'].format in FLOAT_FORMATS:
+            return self._resolve_float(node, device, directives, input_contracts, precision)
         # An int8 tensor runs through the int16 Horner core (widen by WIDEN_BITS in, narrow by the output shift,
         # which already rounds in the kernel's mode): the polynomial belongs to int16 at frac + WIDEN_BITS.
         wide = precision['lhs'].format == 'int8'
@@ -325,17 +363,62 @@ class ActivationHornerOpImplVariant(OpImplVariant):
             stack_bytes=HORNER_STACK_BYTES,
         )
 
+    def _resolve_float(self, node: OpNode, device, directives, input_contracts, precision) -> ActivationConfig:
+        """A float32 (AIE) or bfloat16 (AIE-ML) Horner activation: the bare float type, no frac, no shift."""
+        in_tensor = input_tensor_for_role(node, 'lhs')
+        out_tensor = node.outputs[0]
+        fmt = precision['lhs'].format
+        check_float_output(node.name, precision['lhs'], precision['output'])
+        activation = str(node.metadata.get('activation', '')).lower()
+        degree = float_degree(node.name, activation, fmt, directives.get('horner_degree'))
+        accuracy.report_float(node.name, activation, fmt, device, degree=degree)
+        # 16 lanes, the width the float Act:: paths were measured at (hw/lut_kernel.cc)
+        vec_size = 16
+        cas_num, staging_contract, io_views, adopted = _tile_views(
+            node,
+            device,
+            directives,
+            input_contracts,
+            in_tensor,
+            out_tensor,
+            precision['lhs'].width // 8,
+            vec_size,
+            int(device.bank_mem_bytes),
+        )
+        return ActivationConfig(
+            precision=precision,
+            parallelism=ParallelismConfig(cas_num=int(cas_num), contract=staging_contract),
+            vec_size=vec_size,
+            io_views=io_views,
+            alternating_horizontal=device.alternating_horizontal,
+            flags=ActivationFlags(fn=ACT_FN_IDS[activation], method=METHOD_HORNER, degree=degree),
+            shift=0,
+            out_q=0,
+            accumulator_tag=infer_accumulator_tag(device, precision['lhs'], precision['lhs']),
+            adopted_staging=None if adopted is None else adopted.port_staging,
+            microtile=io_views[in_tensor.name].microtile,
+            wide=False,
+            stack_bytes=HORNER_STACK_BYTES,
+        )
+
     def validate_config(self, node: OpNode, config: ActivationConfig, device) -> None:
         activation = str(node.metadata.get('activation', '')).lower()
         dtype_str = config.precision['lhs'].format
         frac_in = int(config.precision['lhs'].frac)
+        if dtype_str in FLOAT_FORMATS:
+            float_degree(node.name, activation, dtype_str, config.flags.degree)
+            self._check_whole_vectors(node, config)
+            return
         if config.wide:
             dtype_str, frac_in = 'int16', frac_in + lut_model.WIDEN_BITS
         check_frac_range(node.name, activation, dtype_str, frac_in, wide=config.wide)
         check_horner_params(
             node.name, activation, dtype_str, frac_in, config.flags.degree, config.shift, device.generation
         )
+        self._check_whole_vectors(node, config)
 
+    @staticmethod
+    def _check_whole_vectors(node: OpNode, config: ActivationConfig) -> None:
         elements = int(math.prod(config.io_views[input_tensor_for_role(node, 'lhs').name].tile))
         if elements % int(config.vec_size):
             raise ConfigRefused(
@@ -432,6 +515,7 @@ class ActivationLutOpImplVariant(ActivationHornerOpImplVariant):
         check_act_format(node.name, precision['lhs'].format, generation, 'lut')
 
         dtype, frac_in, width = precision['lhs'].format, int(precision['lhs'].frac), int(precision['lhs'].width)
+        is_float = dtype in FLOAT_FORMATS
         # An int8 tensor runs through the int16 table (widen by WIDEN_BITS in, narrow out): the table, its size
         # and the index all belong to int16 at frac + WIDEN_BITS; only the tensors stay int8.
         wide = dtype == 'int8'
@@ -440,7 +524,10 @@ class ActivationLutOpImplVariant(ActivationHornerOpImplVariant):
             lut_model.wide_entry_frac(activation, frac_in) if wide else lut_model.entry_frac(dtype, frac_in, activation)
         )
         out_width, out_frac = int(precision['output'].width), int(precision['output'].frac)
-        if out_width != width or out_frac != ef:
+        if is_float:
+            # a float table holds values: the output is the input's float format, no frac
+            check_float_output(node.name, precision['lhs'], precision['output'])
+        elif out_width != width or out_frac != ef:
             raise ConfigRefused(
                 f'{node.name}: the LUT output is fixed at ap_fixed<{width},{width - ef}> (frac {ef}); '
                 "set that precision or leave it 'auto'"
@@ -455,9 +542,10 @@ class ActivationLutOpImplVariant(ActivationHornerOpImplVariant):
         cap = lut_model.max_size(activation, table_dtype, table_frac, bank_bytes, lookup_bank_bits)
         lo = lut_model.min_size(activation, table_dtype)
         if size > cap:
+            at = '' if is_float else f' frac {table_frac}'
             raise ConfigRefused(
-                f'{node.name}: lut_size {size} exceeds the cap: at most {cap} for {activation} {table_dtype} '
-                f'frac {table_frac} on {generation}'
+                f'{node.name}: lut_size {size} exceeds the cap: at most {cap} for {activation} {table_dtype}{at} '
+                f'on {generation}'
             )
         if size < lo:
             raise ConfigRefused(
@@ -466,10 +554,14 @@ class ActivationLutOpImplVariant(ActivationHornerOpImplVariant):
 
         # the frac rule: the format must hold [-RANGE, RANGE) (it also covers the residual tables' own bound,
         # lut_model.max_frac: max(x, 0) up to RANGE at the table's frac)
-        check_frac_range(node.name, activation, table_dtype, table_frac, wide=wide)
-
+        if size & (size - 1):
+            raise ConfigRefused(f'{node.name}: lut_size {size} is not a power of two')
+        if is_float:
+            accuracy.report_float(node.name, activation, dtype, device, size=size)
+        else:
+            check_frac_range(node.name, activation, table_dtype, table_frac, wide=wide)
+            accuracy.report(node.name, activation, dtype, frac_in, out_frac, device, size=size)
         table = lut_model.make_table(activation, table_dtype, table_frac, size)
-        accuracy.report(node.name, activation, dtype, frac_in, out_frac, device, size=size)
 
         elem_bytes = max(1, width // 8)
         vec_size = 16
@@ -498,12 +590,7 @@ class ActivationLutOpImplVariant(ActivationHornerOpImplVariant):
         )
 
     def validate_config(self, node: OpNode, config: ActivationConfig, _device) -> None:
-        elements = int(math.prod(config.io_views[input_tensor_for_role(node, 'lhs').name].tile))
-        if elements % int(config.vec_size):
-            raise ConfigRefused(
-                f'{node.name}: a tile of {elements} elements is not whole {config.vec_size}-element vectors, which '
-                'the activation kernel steps through.'
-            )
+        self._check_whole_vectors(node, config)
 
 
 @register_variant

@@ -91,8 +91,16 @@ def test_min_size_covers_index_span(fn, dtype, frac):
 def test_min_size_negative_control_sigmoid_int32():
     # Below the span the index shift is undefined (log2 of zero): the model must refuse it.
     size = lm.min_size('sigmoid', 'int32') // 2
-    with pytest.raises((ValueError, OverflowError)):
+    with pytest.raises(ValueError, match='power-of-two multiple'):
         lm.index_shift('int32', 16, 'sigmoid', size)
+    # Control: the smallest legal size has a shift.
+    assert lm.index_shift('int32', 16, 'sigmoid', lm.min_size('sigmoid', 'int32')) == 16
+
+
+def test_index_shift_refuses_a_size_that_is_not_a_power_of_two_multiple():
+    with pytest.raises(ValueError, match='power-of-two multiple'):
+        lm.index_shift('int16', 8, 'tanh', 24)  # span 8, ratio 3
+    assert lm.index_shift('int16', 8, 'tanh', 32) == 6  # control: span 8, ratio 4 -> shift 2
 
 
 @pytest.mark.skip(reason='the fixture grid never overflows an entry; no refused combo to pin')

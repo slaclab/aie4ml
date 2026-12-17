@@ -20,17 +20,23 @@ void activation_kernel<ConfigT>::run(
   // 32-lane vector on AIE-ML, mostly NOPs). Two independent vectors per iteration let the scheduler overlap two
   // chains; the arithmetic per vector is untouched, so the result is bit-identical.
   auto one = [&](const data_t* src) __attribute__((always_inline)) {
-    aie::vector<act_t, VEC> x;
-    if constexpr (wide) {
-      // int8: widen to the int16 code at frac + 8 (code << 8); the narrow below rounds in the kernel's mode
-      aie::vector<data_t, VEC> x8 = aie::load_v<VEC>(src);
-      x = aie::to_vector<int16>(aie::from_vector<acc_scalar_t>(x8.unpack(), 8), 0);
+    if constexpr (is_float) {
+      // float: Act:: takes and returns the float type itself (no accumulator, no shift)
+      aie::vector<data_t, VEC> x = aie::load_v<VEC>(src);
+      return Act::apply<ActT>(x);
     } else {
-      x = aie::load_v<VEC>(src);
+      aie::vector<act_t, VEC> x;
+      if constexpr (wide) {
+        // int8: widen to the int16 code at frac + 8 (code << 8); the narrow below rounds in the kernel's mode
+        aie::vector<data_t, VEC> x8 = aie::load_v<VEC>(src);
+        x = aie::to_vector<int16>(aie::from_vector<acc_scalar_t>(x8.unpack(), 8), 0);
+      } else {
+        x = aie::load_v<VEC>(src);
+      }
+      auto y = Act::apply<ActT>(x);
+      auto acc = aie::from_vector<acc_scalar_t>(y);
+      return aie::to_vector<result_t>(acc, ConfigT::ACT_SHIFT);
     }
-    auto y = Act::apply<ActT>(x);
-    auto acc = aie::from_vector<acc_scalar_t>(y);
-    return aie::to_vector<result_t>(acc, ConfigT::ACT_SHIFT);
   };
 
   // U independent vectors per iteration: 2 when the tile holds an even count. Measured statically (gen2 int16 tanh,

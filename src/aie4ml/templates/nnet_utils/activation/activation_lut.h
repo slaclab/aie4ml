@@ -18,7 +18,8 @@ public:
   // at frac + 8, and data_t / result_t stay int8.
   static constexpr bool wide = ConfigT::ACT_WIDE != 0;
   using act_t = std::conditional_t<wide, int16, data_t>;
-  using ActT = typename act_select<ConfigT::ACT_FN, Act::Q<act_t, ConfigT::ACT_FRAC_IN>,
+  using ActT = typename act_select<ConfigT::ACT_FN,
+                                   typename act_format<act_t, ConfigT::ACT_FRAC_IN, ConfigT::ACT_FLOAT != 0>::type,
                                    Act::lut, ConfigT::ACT_LUT_SIZE>::type;
   using store_t = typename ActT::store_type;
   static constexpr int N = 2 * ConfigT::ACT_LUT_SIZE;

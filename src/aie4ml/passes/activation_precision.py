@@ -12,6 +12,7 @@ from ..op_impls.families.activation import lut_model
 from ..op_impls.families.activation.activation import DEFAULT_DEGREE
 from ..op_impls.families.activation.precision_model import (
     AMAX,
+    FLOAT_FORMATS,
     ODD_FORM,
     max_degree_for,
     min_frac_for,
@@ -41,7 +42,8 @@ class ResolveActivationPrecision(AIEPass):
       does not choose the frac, the compiler does. A tensor from any other producer, with other consumers, or
       that is a graph output keeps its frac and the frac rule refuses it if it is too fine.
     * output: the precision its Horner kernel produces (the input's width, frac = out_q at the degree in use,
-      shift 0), or the table's entry frac for the LUT method.
+      shift 0), or the table's entry frac for the LUT method. A float activation (float32 on AIE, bfloat16 on
+      AIE-ML) writes its input's float format.
 
     A user-set precision is kept; `act_precision` overrides either. Runs before FuseOps, so a fused and a
     standalone activation both see the derived precision. A config the activation family would refuse is left
@@ -64,6 +66,14 @@ class ResolveActivationPrecision(AIEPass):
 
             in_tv = input_tensor_for_role(node, 'lhs')
             storage = resolve_exact_storage_dtype(in_tv.precision, namespace='lhs', layer_name=node.name)
+            if storage.format in FLOAT_FORMATS:
+                # a float activation (either method) writes its input's float format; there is no frac to choose
+                out_tv = node.outputs[0]
+                if out_tv.precision != in_tv.precision:
+                    out_tv.precision = in_tv.precision
+                    changed = True
+                    log.info(f'activation {node.name}: output precision set to {storage.format} (its input)')
+                continue
             if storage.format in ('int8', 'int16', 'int32') and self._owns_input(ctx, in_tv):
                 want = self._auto_input_frac(fn, storage.format, in_tv.producer)
                 if want is not None and int(storage.frac) != want:

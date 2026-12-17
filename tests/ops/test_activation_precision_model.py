@@ -123,10 +123,11 @@ def test_horner_params_degree_above_table_is_config_refused():
         horner_params('act', 'tanh', storage_in, storage_out, 14)
 
 
-@pytest.mark.parametrize('dtype', ['int8', 'uint8', 'uint16', 'uint32', 'bfloat16', 'float32', 'int4'])
+@pytest.mark.parametrize('dtype', ['int8', 'int32', 'uint8', 'uint16', 'uint32', 'bfloat16', 'float32', 'int4'])
 @pytest.mark.parametrize('generation', ['AIE', 'AIE-ML'])
 def test_check_act_format_refuses_unsupported(dtype, generation):
-    """int16 and int32 are activation input formats on either generation; int8 on both too, through the int16 kernels."""
+    """int8 and int16 are the activation input formats on either generation (int8 through the int16 kernels); int32
+    is refused, as aie4ml writes no int32 tensor (user decision 2026-12-16)."""
     from aie4ml.errors import ConfigRefused
     from aie4ml.op_impls.families.activation.activation import check_act_format
 
@@ -134,13 +135,14 @@ def test_check_act_format_refuses_unsupported(dtype, generation):
         for method in ('horner', 'lut'):
             check_act_format('act', dtype, generation, method)
         return
-    with pytest.raises(ConfigRefused, match='supported: int16, int32'):
-        check_act_format('act', dtype, generation)
+    for method in ('horner', 'lut'):
+        with pytest.raises(ConfigRefused, match='supported: int16, int8'):
+            check_act_format('act', dtype, generation, method)
 
 
-@pytest.mark.parametrize('dtype', ['int16', 'int32'])
+@pytest.mark.parametrize('dtype', ['int16'])
 @pytest.mark.parametrize('generation', ['AIE', 'AIE-ML'])
-def test_check_act_format_admits_int16_int32(dtype, generation):
+def test_check_act_format_admits_int16(dtype, generation):
     from aie4ml.op_impls.families.activation.activation import check_act_format
 
     check_act_format('act', dtype, generation)
@@ -174,11 +176,16 @@ def test_acc32_overflow_guard_refuses_elu_degree1_frac15():
     from aie4ml.op_impls.families.activation.activation import check_horner_params
     from aie4ml.op_impls.families.activation.precision_model import acc32_overflows
 
-    assert acc32_overflows('elu', 'int16', 15, 1)
-    assert not acc32_overflows('elu', 'int16', 14, 1)
-    assert not acc32_overflows('elu', 'int16', 15, 2)
-    assert not acc32_overflows('gelu', 'int16', 15, 1)
-    assert not acc32_overflows('elu', 'int32', 28, 1)
-    with pytest.raises(ConfigRefused, match='overflows the 32-bit accumulator'):
-        check_horner_params('act', 'elu', 'int16', 15, 1, 0)
-    check_horner_params('act', 'elu', 'int16', 14, 1, 0)
+    assert acc32_overflows('elu', 'int16', 15, 1, 'AIE-ML')
+    assert not acc32_overflows('elu', 'int16', 15, 1, 'AIE')  # gen1 holds 48 bits
+    assert not acc32_overflows('elu', 'int16', 14, 1, 'AIE-ML')
+    assert not acc32_overflows('elu', 'int16', 15, 2, 'AIE-ML')
+    assert not acc32_overflows('gelu', 'int16', 15, 1, 'AIE-ML')
+    assert not acc32_overflows('elu', 'int32', 28, 1, 'AIE-ML')
+    # Since the frac rule (2026-12-16) int16 frac 15 is refused for elu before the acc32 guard can speak (pinned
+    # frac 12), on both generations; the guard itself is exercised above and in test_activation_guards.py.
+    with pytest.raises(ConfigRefused, match='fewer integer bits'):
+        check_horner_params('act', 'elu', 'int16', 15, 1, 0, 'AIE-ML')
+    with pytest.raises(ConfigRefused, match='fewer integer bits'):
+        check_horner_params('act', 'elu', 'int16', 15, 1, 0, 'AIE')
+    check_horner_params('act', 'elu', 'int16', 12, 1, 0, 'AIE-ML')

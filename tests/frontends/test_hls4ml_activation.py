@@ -538,51 +538,6 @@ def _int32_linear_check(
     assert m > 0
 
 
-def _int32_tanh_check(
-    np,
-    hls4ml,
-    keras,
-    outdir,
-    project,
-    features,
-    sweep,
-    *,
-    part=None,
-    weight='ap_fixed<16,6>',
-    label='',
-    simulator='x86',
-    fused=False,
-):
-    scale, mult = _INT32_SWEEPS[sweep]
-    codes = np.arange(-32768, 32768, dtype=np.int64)
-    x = codes * mult
-    fx = np.load(FIXTURES / 'tanh_int32_frac16_horner_d7.npz')
-    golden = fx[f'golden_{sweep}'].astype(np.int64)
-    raw = fx[f'raw_{sweep}'].astype(np.int64)
-
-    model = _int32_widening_model(np, keras, 'tanh', features, scale)
-    y = _int32_widening_predict(
-        hls4ml, np, model, outdir, project, features, part=part, weight=weight, simulator=simulator, fused=fused
-    )
-
-    d = y - golden
-    n_mismatch = int(np.count_nonzero(d))
-    max_delta = int(np.max(np.abs(d)))
-    print(f'{label}I32 F{features} {sweep} tanh: n_mismatch={n_mismatch} max_delta={max_delta}')
-    hist = {}
-    for v in d[d != 0].tolist():
-        hist[int(v)] = hist.get(int(v), 0) + 1
-    print(f'{label}I32 F{features} {sweep} tanh hist: {dict(sorted(hist.items()))}')
-    print(f'{label}I32 F{features} {sweep} tanh negctl: max|y-raw|={int(np.max(np.abs(y - raw)))}')
-    print(
-        f'{label}I32 F{features} {sweep} tanh fp64: '
-        f'max|y/65536 - tanh(x/65536)|={float(np.max(np.abs(y / 65536.0 - np.tanh(x / 65536.0))))}'
-    )
-
-    assert _exact(y, golden)
-    assert not _within_one_code(y, raw)
-
-
 @pytest.mark.aie_ir
 @pytest.mark.requires_vitis
 @pytest.mark.parametrize('sweep', ['coarse', 'fine'])
@@ -596,22 +551,29 @@ def test_aie_x86_int32_linear_control(tmp_path: Path, sweep):
 
 @pytest.mark.aie_ir
 @pytest.mark.requires_vitis
-@pytest.mark.parametrize('sweep', ['coarse', 'fine'])
-def test_aie_x86_int32_tanh_vs_fixture(tmp_path: Path, sweep):
-    """Int32 tanh at 16 lanes, judged against the committed int32 fixture (equal to the fixture exactly at frac 16)."""
+@pytest.mark.parametrize('gen', ['AIE-ML', 'AIE'])
+@pytest.mark.parametrize(
+    'act, act_cfg, fused',
+    [
+        ('tanh', None, False),
+        ('elu', None, False),
+        ('tanh', None, True),
+        ('tanh', {'method': 'lut'}, False),
+    ],
+    ids=['tanh-horner', 'elu-horner', 'tanh-fused', 'tanh-lut'],
+)
+def test_int32_activation_is_refused(tmp_path: Path, gen, act, act_cfg, fused):
+    """An activation reading an int32 tensor is refused by name on both generations and with both methods: aie4ml's
+    activation formats are int8 and int16 (user decision 2026-12-16). Negative control: the int32 linear chain
+    still converts (test_aie_x86_int32_linear_control), so the refusal is the activation's, not the Dense's."""
     _require_vitis()
     np, hls4ml, keras = _imports()
-    name = f'proj_i32_tanh_{sweep}'
-    _int32_tanh_check(np, hls4ml, keras, tmp_path / name, name, 16, sweep)
-
-
-@pytest.mark.aie_ir
-@pytest.mark.requires_vitis
-def test_aie_x86_int32_tanh_vs_fixture_f32(tmp_path: Path):
-    """Int32 tanh with 32 features (two 16-lane vectors per row), coarse sweep, judged against the fixture."""
-    _require_vitis()
-    np, hls4ml, keras = _imports()
-    _int32_tanh_check(np, hls4ml, keras, tmp_path / 'proj_i32_tanh_f32', 'proj_i32_tanh_f32', 32, 'coarse')
+    kw = {} if gen == 'AIE-ML' else {'part': _AIE1_PART, 'weight': _AIE1_WEIGHT}
+    layer = keras.layers.ELU(name='act') if act == 'elu' else None
+    model = _int32_widening_model(np, keras, act, 16, 1.0, act_layer=layer)
+    name = f'proj_i32_refused_{act}_{"lut" if act_cfg else "horner"}_{fused}'
+    with pytest.raises(ConfigRefused, match="activation input format 'int32' is not supported"):
+        _int32_widening_predict(hls4ml, np, model, tmp_path / name, name, 16, act_cfg=act_cfg, fused=fused, **kw)
 
 
 # AIE (gen1): the platform is named without its release, so any installed Vitis resolves it;
@@ -654,28 +616,6 @@ def test_aie1_x86_int32_linear_control(tmp_path: Path, sweep):
 
 @pytest.mark.aie_ir
 @pytest.mark.requires_vitis
-@pytest.mark.parametrize('sweep', ['coarse', 'fine'])
-def test_aie1_x86_int32_tanh_vs_fixture(tmp_path: Path, sweep):
-    """AIE (gen1) int32 tanh, 16 features (two 8-lane vectors per row), equal to the int32 fixture exactly."""
-    _require_vitis()
-    np, hls4ml, keras = _imports()
-    name = f'proj_aie1_i32_tanh_{sweep}'
-    _int32_tanh_check(np, hls4ml, keras, tmp_path / name, name, 16, sweep, **_AIE1_KW)
-
-
-@pytest.mark.aie_ir
-@pytest.mark.requires_vitis
-def test_aie1_x86_int32_tanh_vs_fixture_f8(tmp_path: Path):
-    """AIE (gen1) int32 tanh with 8 features (8 lanes at int32), coarse sweep, judged against the fixture."""
-    _require_vitis()
-    np, hls4ml, keras = _imports()
-    _int32_tanh_check(
-        np, hls4ml, keras, tmp_path / 'proj_aie1_i32_tanh_f8', 'proj_aie1_i32_tanh_f8', 8, 'coarse', **_AIE1_KW
-    )
-
-
-@pytest.mark.aie_ir
-@pytest.mark.requires_vitis
 def test_aie_aiesim_identity_tanh_vs_fixture_f32(tmp_path: Path):
     """gen2 (xcve2802) int16 tanh at 32 lanes, judged against the fixture on the AIE simulator."""
     _require_vitis()
@@ -694,25 +634,6 @@ def test_aie_aiesim_identity_tanh_vs_fixture_f32(tmp_path: Path):
 
 @pytest.mark.aie_ir
 @pytest.mark.requires_vitis
-def test_aie_aiesim_int32_tanh_vs_fixture(tmp_path: Path):
-    """gen2 (xcve2802) int32 tanh at 16 lanes, coarse sweep, judged against the fixture on the AIE simulator."""
-    _require_vitis()
-    np, hls4ml, keras = _imports()
-    _int32_tanh_check(
-        np,
-        hls4ml,
-        keras,
-        tmp_path / 'proj_sim_i32_tanh_coarse',
-        'proj_sim_i32_tanh_coarse',
-        16,
-        'coarse',
-        label='AIESIM ',
-        simulator='aie',
-    )
-
-
-@pytest.mark.aie_ir
-@pytest.mark.requires_vitis
 def test_aie1_aiesim_identity_tanh_vs_fixture(tmp_path: Path):
     """gen1 (xcvc1902) int16 tanh at 16 lanes, judged against the fixture on the AIE simulator."""
     _require_vitis()
@@ -724,25 +645,6 @@ def test_aie1_aiesim_identity_tanh_vs_fixture(tmp_path: Path):
         tmp_path / 'proj_aie1_sim_id_tanh_f16',
         'proj_aie1_sim_id_tanh_f16',
         16,
-        **{**_AIE1_KW, 'label': 'AIE1 AIESIM '},
-        simulator='aie',
-    )
-
-
-@pytest.mark.aie_ir
-@pytest.mark.requires_vitis
-def test_aie1_aiesim_int32_tanh_vs_fixture_f8(tmp_path: Path):
-    """gen1 (xcvc1902) int32 tanh at 8 lanes, coarse sweep, judged against the fixture on the AIE simulator."""
-    _require_vitis()
-    np, hls4ml, keras = _imports()
-    _int32_tanh_check(
-        np,
-        hls4ml,
-        keras,
-        tmp_path / 'proj_aie1_sim_i32_tanh_f8',
-        'proj_aie1_sim_i32_tanh_f8',
-        8,
-        'coarse',
         **{**_AIE1_KW, 'label': 'AIE1 AIESIM '},
         simulator='aie',
     )
@@ -912,36 +814,6 @@ def _identity_elu_check(
     assert not _exact(y, other)
 
 
-def _int32_elu_check(
-    np, hls4ml, keras, outdir, project, features, *, part=None, weight='ap_fixed<16,6>', label='', fused=False
-):
-    scale, _ = _INT32_SWEEPS['coarse']
-    fx = np.load(FIXTURES / 'elu_int32_frac16_horner.npz')
-    golden = fx['golden_d7'].astype(np.int64)
-    other = fx['golden_d5'].astype(np.int64)
-    model = _int32_widening_model(np, keras, 'elu', features, scale, act_layer=keras.layers.ELU(name='act'))
-    y = _int32_widening_predict(
-        hls4ml,
-        np,
-        model,
-        outdir,
-        project,
-        features,
-        part=part,
-        weight=weight,
-        act_result='ap_fixed<32,17>',
-        fused=fused,
-    )
-    d = y - golden
-    print(
-        f'{label}I32 F{features} coarse elu d7: n_mismatch={int(np.count_nonzero(d))} '
-        f'max_delta={int(np.max(np.abs(d)))}'
-    )
-    print(f'{label}I32 F{features} coarse negctl d5: differ={int(np.count_nonzero(y != other))}')
-    assert _exact(y, golden)
-    assert not _exact(y, other)
-
-
 @pytest.mark.aie_ir
 @pytest.mark.requires_vitis
 def test_aie_x86_identity_elu_vs_fixture(tmp_path: Path):
@@ -979,24 +851,6 @@ def test_aie1_x86_identity_elu_vs_fixture(tmp_path: Path):
     _identity_elu_check(
         np, hls4ml, keras, tmp_path / 'proj_aie1_id_elu_f16', 'proj_aie1_id_elu_f16', 16, 7, 5, **_AIE1_KW
     )
-
-
-@pytest.mark.aie_ir
-@pytest.mark.requires_vitis
-def test_aie_x86_int32_elu_vs_fixture(tmp_path: Path):
-    """gen2 (xcve2802) int32 ELU at 16 features, frac 16 coarse sweep, Horner degree 7, exact vs the fixture."""
-    _require_vitis()
-    np, hls4ml, keras = _imports()
-    _int32_elu_check(np, hls4ml, keras, tmp_path / 'proj_i32_elu_f16', 'proj_i32_elu_f16', 16)
-
-
-@pytest.mark.aie_ir
-@pytest.mark.requires_vitis
-def test_aie1_x86_int32_elu_vs_fixture_f8(tmp_path: Path):
-    """gen1 (xcvc1902) int32 ELU at 8 features, frac 16 coarse sweep, Horner degree 7, exact vs the fixture."""
-    _require_vitis()
-    np, hls4ml, keras = _imports()
-    _int32_elu_check(np, hls4ml, keras, tmp_path / 'proj_aie1_i32_elu_f8', 'proj_aie1_i32_elu_f8', 8, **_AIE1_KW)
 
 
 # A Horner activation fused into the Dense that produces its input (fuse_activation is True by default).
@@ -1112,44 +966,6 @@ def test_aie1_x86_identity_tanh_fused_vs_fixture(tmp_path: Path):
         tmp_path / 'proj_aie1_fused_tanh_f16',
         'proj_aie1_fused_tanh_f16',
         16,
-        fused=True,
-        **{**_AIE1_KW, 'label': 'AIE1 FUSED '},
-    )
-
-
-@pytest.mark.aie_ir
-@pytest.mark.requires_vitis
-def test_aie_x86_int32_tanh_fused_vs_fixture(tmp_path: Path):
-    """gen2 (xcve2802) int32 tanh fused into the Dense, 16 features, coarse sweep, exact against the fixture."""
-    _require_vitis()
-    np, hls4ml, keras = _imports()
-    _int32_tanh_check(
-        np,
-        hls4ml,
-        keras,
-        tmp_path / 'proj_fused_i32_tanh_f16',
-        'proj_fused_i32_tanh_f16',
-        16,
-        'coarse',
-        label='FUSED ',
-        fused=True,
-    )
-
-
-@pytest.mark.aie_ir
-@pytest.mark.requires_vitis
-def test_aie1_x86_int32_tanh_fused_vs_fixture_f8(tmp_path: Path):
-    """gen1 (xcvc1902) int32 tanh fused into the Dense, 8 features, coarse sweep, exact against the fixture."""
-    _require_vitis()
-    np, hls4ml, keras = _imports()
-    _int32_tanh_check(
-        np,
-        hls4ml,
-        keras,
-        tmp_path / 'proj_aie1_fused_i32_tanh_f8',
-        'proj_aie1_fused_i32_tanh_f8',
-        8,
-        'coarse',
         fused=True,
         **{**_AIE1_KW, 'label': 'AIE1 FUSED '},
     )
@@ -1324,14 +1140,19 @@ def test_auto_precision_tanh_default(tmp_path: Path, caplog):
 
 @pytest.mark.aie_ir
 def test_auto_precision_gelu_resolves(tmp_path: Path):
-    """gelu at int16 frac 10 (refused today) resolves under 'auto': out_q 9, shift 0."""
+    """gelu at int16 frac 10 (refused with a set precision) resolves under 'auto'. Since 2026-12-16 'auto' also
+    chooses the INPUT frac: the Dense result moves from frac 10 to gelu's pinned frac 13 (the finest format that holds
+    [-4, 4)), and out_q follows that frac at the degree in use; shift 0."""
+    from aie4ml.op_impls.families.activation.precision_model import out_q_for, pinned_frac
+
     np, hls4ml, keras = _imports()
     model = _identity_sandwich(np, keras, 'gelu')
     outdir = tmp_path / 'proj_auto_gelu'
     aie_model = _write_elu_sandwich(hls4ml, model, outdir, 'proj_auto_gelu', act_result=None)
     aie_model.write()
     p = _params(outdir)
-    assert p['ACT_OUT_Q'] == '9'
+    assert p['ACT_FRAC_IN'] == str(pinned_frac('gelu', 'int16')) == '13'
+    assert p['ACT_OUT_Q'] == str(out_q_for('gelu', 'int16', 13, int(p['ACT_DEGREE'])))
     assert p['ACT_SHIFT'] == '0'
 
 
@@ -1408,7 +1229,8 @@ def test_auto_precision_follows_horner_degree(tmp_path: Path):
     aie_model.write()
     p = _params(outdir)
     assert p['ACT_DEGREE'] == '5'
-    assert p['ACT_OUT_Q'] == str(out_q_for('elu', 'int16', 10, 5))
+    assert p['ACT_FRAC_IN'] == '12'  # 'auto' moved the Dense result to elu's pinned frac
+    assert p['ACT_OUT_Q'] == str(out_q_for('elu', 'int16', 12, 5))
 
 
 @pytest.mark.aie_ir
@@ -1459,18 +1281,37 @@ def test_act_precision_invalid_value(tmp_path: Path):
 
 
 @pytest.mark.aie_ir
-def test_auto_precision_skips_low_odd_frac(tmp_path: Path):
-    """The pass skips a tanh input below the odd-form minimum frac 5; the odd-form guard then refuses it by name."""
+def test_auto_precision_lifts_low_odd_frac(tmp_path: Path):
+    """A tanh input below the odd-form minimum frac 5 (Dense result frac 4): 'auto' lifts the Dense result to tanh's
+    pinned frac 13 and the activation resolves (since 2026-12-16; before, the pass skipped it and the odd-form guard
+    refused)."""
+    np, hls4ml, keras = _imports()
+    model = _identity_sandwich(np, keras, 'tanh')
+    outdir = tmp_path / 'proj_auto_low'
+    aie_model = _write_elu_sandwich(
+        hls4ml, model, outdir, 'proj_auto_low', act_result=None, dense0_result='ap_fixed<16,12>'
+    )
+    aie_model.write()
+    p = _params(outdir)
+    assert p['ACT_FRAC_IN'] == '13'
+    assert p['ACT_OUT_Q'] == '14'
+
+
+@pytest.mark.aie_ir
+def test_pinned_precision_keeps_low_odd_frac_refusal(tmp_path: Path):
+    """With act_precision 'pinned' the Dense result frac 4 is kept as written, and the odd-form guard refuses it by
+    name (the control of the test above: the lift is the automatic mode's doing, not a change of the guard)."""
     np, hls4ml, keras = _imports()
     model = _identity_sandwich(np, keras, 'tanh')
     with pytest.raises(ConfigRefused, match='below the odd-form minimum frac 5'):
         _write_elu_sandwich(
             hls4ml,
             model,
-            tmp_path / 'proj_auto_low',
-            'proj_auto_low',
-            act_result=None,
+            tmp_path / 'proj_pinned_low',
+            'proj_pinned_low',
+            act_result='ap_fixed<16,2>',
             dense0_result='ap_fixed<16,12>',
+            act_cfg={'act_precision': 'pinned'},
         )
 
 
@@ -1658,9 +1499,10 @@ def test_lut_pinned_other_frac_is_refused(tmp_path: Path):
 
 
 @pytest.mark.aie_ir
-@pytest.mark.parametrize('fn,q', [('tanh', 14), ('gelu', 10)])
+@pytest.mark.parametrize('fn,q', [('tanh', 14), ('gelu', 13)])
 def test_lut_auto_precision(tmp_path: Path, fn, q):
-    """An 'auto' output takes the table's frac: tanh int16 at frac 14 (entries), gelu at its input frac 10."""
+    """An 'auto' output takes the table's frac: tanh int16 at frac 14 (entries), gelu at its input frac -- which 'auto'
+    first moves to gelu's pinned frac 13 (since 2026-12-16)."""
     np, hls4ml, keras = _imports()
     model = _identity_sandwich(np, keras, fn)
     outdir = tmp_path / f'proj_lut_auto_{fn}'
@@ -1753,36 +1595,6 @@ def test_aie_x86_lut_identity(tmp_path: Path, fn, act_result):
 
 @pytest.mark.aie_ir
 @pytest.mark.requires_vitis
-def test_aie_x86_lut_int32_tanh(tmp_path: Path):
-    """The int32 lut kernel (tanh at frac 16) on x86sim is bit-exact to lut_model."""
-    from aie4ml.op_impls.families.activation import lut_model as lm
-
-    _require_vitis()
-    np, hls4ml, keras = _imports()
-    x = np.arange(-32768, 32768, dtype=np.int64) * 64
-    model = _int32_widening_model(np, keras, 'tanh', 16, 1.0)
-    y = _int32_widening_predict(
-        hls4ml,
-        np,
-        model,
-        tmp_path / 'proj_lut_i32_tanh',
-        'proj_lut_i32_tanh',
-        16,
-        act_result='ap_fixed<32,2>',
-        act_cfg={'method': 'lut'},
-    )
-    golden = lm.model('tanh', 'int32', 16, 2048, x)
-    neg = lm.model('tanh', 'int32', 16, 1024, x)
-    n_mismatch = int(np.count_nonzero(y != golden))
-    max_delta = int(np.max(np.abs(y - golden)))
-    negctl = int(np.count_nonzero(y != neg))
-    print(f'LUT tanh int32 s2048: n_mismatch={n_mismatch} max_delta={max_delta} negctl_mismatch={negctl}')
-    assert _exact(y, golden)
-    assert negctl > 0
-
-
-@pytest.mark.aie_ir
-@pytest.mark.requires_vitis
 def test_aie_aiesim_lut_identity_tanh(tmp_path: Path):
     """The lut kernel on the AIE-ML simulator is bit-exact to lut_model at tanh int16 frac 10."""
     _require_vitis()
@@ -1824,39 +1636,6 @@ def test_aie1_x86_lut_identity(tmp_path: Path, fn, act_result):
         bank=(8192, None),
         label='AIE1 ',
     )
-
-
-@pytest.mark.aie_ir
-@pytest.mark.requires_vitis
-def test_aie1_x86_lut_int32_tanh(tmp_path: Path):
-    """The gen1 int32 gather kernel (tanh at frac 16) on x86sim is bit-exact to lut_model."""
-    from aie4ml.op_impls.families.activation import lut_model as lm
-
-    _require_vitis()
-    np, hls4ml, keras = _imports()
-    x = np.arange(-32768, 32768, dtype=np.int64) * 64
-    model = _int32_widening_model(np, keras, 'tanh', 16, 1.0)
-    y = _int32_widening_predict(
-        hls4ml,
-        np,
-        model,
-        tmp_path / 'proj_aie1_lut_i32_tanh',
-        'proj_aie1_lut_i32_tanh',
-        16,
-        part=_AIE1_PART,
-        weight=_AIE1_WEIGHT,
-        act_result='ap_fixed<32,2>',
-        act_cfg={'method': 'lut'},
-    )
-    size = lm.default_size('tanh', 'int32', 16, 8192, None)
-    golden = lm.model('tanh', 'int32', 16, size, x)
-    neg = lm.model('tanh', 'int32', 16, size // 2, x)
-    n_mismatch = int(np.count_nonzero(y != golden))
-    max_delta = int(np.max(np.abs(y - golden)))
-    negctl = int(np.count_nonzero(y != neg))
-    print(f'AIE1 LUT tanh int32 s{size}: n_mismatch={n_mismatch} max_delta={max_delta} negctl_mismatch={negctl}')
-    assert _exact(y, golden)
-    assert negctl > 0
 
 
 @pytest.mark.aie_ir

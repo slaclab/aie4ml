@@ -6,7 +6,6 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-
 from aie4ml.op_impls.families.activation import lut_model as lm
 
 FIXTURE = Path(__file__).resolve().parent / 'fixtures' / 'activation_lut_tables.npz'
@@ -101,9 +100,3 @@ def test_index_shift_refuses_a_size_that_is_not_a_power_of_two_multiple():
     with pytest.raises(ValueError, match='power-of-two multiple'):
         lm.index_shift('int16', 8, 'tanh', 24)  # span 8, ratio 3
     assert lm.index_shift('int16', 8, 'tanh', 32) == 6  # control: span 8, ratio 4 -> shift 2
-
-
-@pytest.mark.skip(reason='the fixture grid never overflows an entry; no refused combo to pin')
-def test_make_table_refuses_entry_overflow():
-    with pytest.raises(ValueError):
-        lm.make_table('tanh', 'int16', 15, 16)

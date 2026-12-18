@@ -359,7 +359,8 @@ def run_variant(gen, dtype, sim='x86', out=None, iters=32, overrides=None, profi
             fin = r['in_format'] + ('' if r['in_frac'] is None else f' frac {r["in_frac"]}')
             fout = r['out_format'] + ('' if r['out_frac'] is None else f' frac {r["out_frac"]}')
             print(
-                f'  {r["node"]:>10s} {r["activation"]:8s} {r["method"]:6s} {str(r["param"]):>5s}  in {fin}  ->  out {fout}'
+                f'  {r["node"]:>10s} {r["activation"]:8s} {r["method"]:6s} {str(r["param"]):>5s}'
+                f'  in {fin}  ->  out {fout}'
             )
         print(
             f'  vs float Keras: max |err| {rep["max_abs_err_vs_keras"]:.4g}, mean {rep["mean_abs_err_vs_keras"]:.4g};'

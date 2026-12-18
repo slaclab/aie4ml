@@ -7,7 +7,6 @@ the acc32 guard needs the project's reference model (numpy Horner replica) and l
 """
 
 import pytest
-
 from aie4ml.errors import ConfigRefused
 from aie4ml.op_impls.families.activation.activation import check_frac_range, check_horner_params
 from aie4ml.op_impls.families.activation.precision_model import (

@@ -11,13 +11,12 @@ import os
 import ml_dtypes
 import numpy as np
 import pytest
-from helpers import PART as _DEFAULT_PART
-from helpers import TensorProto, helper, lower, make_model, numpy_helper
-
 from aie4ml.errors import ConfigRefused
 from aie4ml.op_impls.families.activation import lut_model
 from aie4ml.op_impls.families.activation.activation import check_act_format
 from aie4ml.op_impls.families.activation.precision_model import float_max_degree
+from helpers import PART as _DEFAULT_PART
+from helpers import TensorProto, helper, lower, make_model, numpy_helper
 
 PART_GEN2 = os.environ.get('AIE4ML_TEST_PART', _DEFAULT_PART)
 PART_GEN1 = 'xilinx_vck190_base'
@@ -210,7 +209,8 @@ def test_float32_stimulus_text_round_trips():
 @pytest.mark.parametrize('method', ['lut', 'horner'])
 def test_x86_float_gelu(tmp_path, generation, method):
     """gelu (folded and residual, the hardest table shape) through x86sim on each generation: the LUT is bit-exact
-    against lut_model; Horner is within the fit error of the true function (plus the float32 chain's rounding and one output ulp)."""
+    against lut_model; Horner is within the fit error of the true function (plus the float32 chain's rounding
+    and one output ulp)."""
     from aie4ml.frontends.onnx import from_onnx
     from aie4ml.op_impls.families.activation.precision_model import FIT_ERROR, FP32_HORNER_ROUNDING, RANGE
 

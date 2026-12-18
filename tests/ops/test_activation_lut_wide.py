@@ -6,7 +6,6 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-
 from aie4ml.op_impls.families.activation import lut_model as lm
 
 _data = np.load(Path(__file__).resolve().parent / 'fixtures' / 'activation_lut_wide.npz')

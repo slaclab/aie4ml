@@ -5,7 +5,6 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-
 from aie4ml.op_impls.families.activation import accuracy as A
 from aie4ml.op_impls.families.activation import lut_model
 from aie4ml.op_impls.families.activation.precision_model import AMAX, FIT_ERROR

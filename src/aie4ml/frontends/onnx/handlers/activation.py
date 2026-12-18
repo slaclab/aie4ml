@@ -78,6 +78,7 @@ def _elu(ctx: OnnxImportContext, node, node_name: str, directives: dict) -> None
     alpha = float(attr(node, 'alpha', 1.0))
     if alpha != 1.0:
         raise ValueError(
-            f'{node_name}: Elu with alpha={alpha:g} is not supported; the activation kernel computes elu with alpha 1 only.'
+            f'{node_name}: Elu with alpha={alpha:g} is not supported; '
+            'the activation kernel computes elu with alpha 1 only.'
         )
     _emit_function(ctx, node, node_name, directives, 'elu')

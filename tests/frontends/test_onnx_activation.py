@@ -9,7 +9,8 @@ import pytest
 from helpers import PART as _DEFAULT_PART
 from helpers import TensorProto, helper, lower, make_model, numpy_helper
 
-# upstream pins the 2026.1 platform; AIE4ML_TEST_PART selects the installed one (Vitis 2025.1: xilinx_vek280_base_202510_1)
+# upstream pins the 2026.1 platform; AIE4ML_TEST_PART selects the installed one
+# (Vitis 2025.1: xilinx_vek280_base_202510_1)
 PART = os.environ.get('AIE4ML_TEST_PART', _DEFAULT_PART)
 
 ROWS, FEATURES = 8, 64

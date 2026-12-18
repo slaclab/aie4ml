@@ -7,7 +7,6 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-
 from aie4ml.errors import ConfigRefused
 
 keras = pytest.importorskip('keras')

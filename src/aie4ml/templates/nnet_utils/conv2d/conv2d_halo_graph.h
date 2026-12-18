@@ -94,6 +94,7 @@ private:
     constexpr int WTS = 1 + role::TOP + role::BOTTOM;
     adf::location<adf::kernel>(kk[B]) = adf::tile(COL_START, ROW_START + B);
     adf::location<adf::stack>(kk[B]) = adf::bank(COL_START, ROW_START + B, AIE4ML_STACK_BANK);
+    if constexpr (ConfigT::USE_ACT) adf::stack_size(kk[B]) = 2048;  // a fused Horner frame (conv2d_graph.h)
     adf::location<adf::buffer>(kk[B].in[WTS]) = adf::bank(COL_START, ROW_START + B, AIE4ML_WEIGHT_BANK);
     adf::location<adf::buffer>(kk[B].in[WTS + 1]) = adf::bank(COL_START, ROW_START + B, AIE4ML_STACK_BANK);
     pin_buffer(kk[B].in[0], ConfigT::IN1_BUFFER_LOCATIONS[B], COL_START, ROW_START);

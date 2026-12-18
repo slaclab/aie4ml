@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "dense_bias_relu_stream.h"
+#include "dense_activation.h"
 #include <type_traits>
 using namespace adf;
 
@@ -183,7 +184,7 @@ finalize_tile(MMUL& C) {
   if constexpr (ConfigT::USE_RELU) {
     return aie::max(v, result_t(0));
   } else {
-    return v;
+    return dense_activation<ConfigT>(v);
   }
 }
 

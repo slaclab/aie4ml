@@ -37,6 +37,9 @@ public:
       const int tileCol = COL_START + (reverse ? CAS_LENGTH - 1 - pos : pos);
       const int tileRow = ROW_START + chain;
       adf::location<adf::kernel>(kk[idx]) = adf::tile(tileCol, tileRow);
+      // A fused Horner epilogue keeps a Horner frame on the stack: ~1.1-1.3 KB measured on the standalone kernel
+      // (HORNER_STACK_BYTES, ERR-020), over ADF's 1 KB default.
+      if constexpr (ConfigT::USE_ACT) adf::stack_size(kk[idx]) = 2048;
       if constexpr (!STREAM_IO) {
         // The Dense bank schedule: stack and bias in the stack bank, weights in the weight bank, and the activations
         // where IN1/OUT1_BUFFER_LOCATIONS put them -- one copy per bank.

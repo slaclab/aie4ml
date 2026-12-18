@@ -58,6 +58,15 @@ struct {{L.struct_name}} {
   static constexpr bool POINTWISE_CORE = {{ 'true' if P.pointwise_core else 'false' }};
   static constexpr int SHIFT = {{P.shift}};
   static constexpr bool USE_RELU = {{ 'true' if P.flags.use_relu else 'false' }};
+  static constexpr bool USE_ACT = {{ 'true' if P.act else 'false' }};
+{% if P.act %}
+  // A Horner activation in the epilogue (dense_activation.h, as Dense runs it): the rows at ACT_FRAC_IN in,
+  // ACT_OUT_Q out, narrowed by ACT_SHIFT.
+  static constexpr int ACT_FN = {{P.act.fn}}, ACT_METHOD = {{P.act.method}}, ACT_DEGREE = {{P.act.degree}};
+  static constexpr int ACT_FRAC_IN = {{P.act.frac_in}}, ACT_OUT_Q = {{P.act.out_q}}, ACT_SHIFT = {{P.act.shift}};
+  using act_acc_t = {{P.act.accumulator_tag}};
+  static constexpr bool ACT_WIDE = {{ 'true' if P.act.wide else 'false' }};  // int8 rows through the int16 core
+{% endif %}
   static constexpr bool POOL = {{ 'true' if P.pool else 'false' }};
   static constexpr int col_placement = {{L.placement.col}};
   static constexpr int row_placement = {{L.placement.row}};

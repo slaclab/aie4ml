@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
-from typing import Any, ClassVar, Dict
+from typing import Any, ClassVar, Dict, Optional, Tuple
 
 import numpy as np
 
@@ -33,12 +33,16 @@ from ...utils.precision import (
     aie_rounding_token,
     aligned_sum_shifts,
     element_bytes,
+    infer_accumulator_tag,
     resolve_accumulator_output_shift,
     resolve_bias_dtype,
     resolve_exact_storage_dtype,
     resolve_operand_precision,
     resolve_output_scale_shift,
 )
+from ..activation import accuracy, lut_model
+from ..activation.activation import WideStorage, check_act_format, check_horner_params, horner_params
+from ..activation.precision_model import FLOAT_FORMATS
 from .common import (
     bitwidths_supported,
     check_register_transpose,
@@ -54,10 +58,61 @@ from .common import (
     pack_vector_by_n_slice,
     requested_contract,
 )
-from .config import DenseConfig, DenseFlags, DensePoolConfig, DenseResidualConfig
+from .config import DenseActConfig, DenseConfig, DenseFlags, DensePoolConfig, DenseResidualConfig
 from .resolver import _build_matmul_io_views, _resolve_parallelism, _resolve_tile_cfg, matmul_dims
 
 POOL_SELECTOR_ROWS = 8  # code rows one selector product sums (dense_pool.cpp): the K of its M x 8 x N mmul
+
+
+def resolve_fused_horner(node: OpNode, device, fused_act, output_storage) -> Tuple[DenseActConfig, Any]:
+    """The epilogue config of a Horner activation fused into `node` (a Dense or a Conv2D, dense_activation.h) and the
+    storage of the rows it reads: the accumulators narrow to those rows, the activation runs on them and writes
+    `output_storage`. One function for both producers, so the two run the same arithmetic as the standalone kernel."""
+    if device.generation not in ('AIE', 'AIE-ML'):
+        raise ConfigRefused(
+            f'{node.name}: a fused {fused_act.activation} runs on AIE and AIE-ML only, not {device.generation}.'
+        )
+    rows = resolve_exact_storage_dtype(fused_act.input_precision, namespace='rows', layer_name=node.name)
+    if rows.format in FLOAT_FORMATS:
+        raise ConfigRefused(
+            f'{node.name}: a {rows.format} {fused_act.activation} is not fused; it runs as its own kernel '
+            '(set fuse_activation false)'
+        )
+    check_act_format(node.name, rows.format, device.generation, 'horner')
+    wide = rows.format == 'int8'  # int8 rows run through the int16 Horner core, as the standalone kernel does
+    core_in = WideStorage('int16', int(rows.frac) + lut_model.WIDEN_BITS) if wide else rows
+    hp = horner_params(node.name, fused_act.activation, core_in, output_storage, fused_act.horner_degree)
+    act = DenseActConfig(
+        fused_act.activation,
+        hp.fn,
+        hp.method,
+        hp.degree,
+        hp.frac_in,
+        hp.out_q,
+        hp.shift,
+        rows.format,
+        infer_accumulator_tag(device, rows, rows),
+        wide,
+    )
+    accuracy.report(
+        node.name,
+        fused_act.activation,
+        rows.format,
+        int(rows.frac),
+        int(output_storage.frac),
+        device,
+        degree=hp.degree,
+        standalone=False,
+    )
+    return act, rows
+
+
+def check_fused_horner(node: OpNode, act: Optional[DenseActConfig], device) -> None:
+    """Refuse a fused Horner epilogue the standalone kernel would refuse (frac rule, degree cap, acc32, shift)."""
+    if act is None:
+        return
+    core_format = 'int16' if act.wide else act.rows_format
+    check_horner_params(node.name, act.activation, core_format, act.frac_in, act.degree, act.shift, device.generation)
 
 
 class _MatmulFamilyVariantBase(OpImplVariant):
@@ -120,7 +175,7 @@ class _DenseVariantBase(_MatmulFamilyVariantBase):
     """Everything the dense variants share, independent of which contract they implement."""
 
     op_type = 'dense'
-    supported_fusions = frozenset({'bias', 'relu', 'output_scale', 'apply_alpha'})
+    supported_fusions = frozenset({'bias', 'relu', 'activation', 'output_scale', 'apply_alpha'})
     kernel_transposes_microtile = True
     graph_header = 'dense_bias_relu_graph.h'
     graph_name = 'dense_bias_relu_graph'
@@ -202,6 +257,10 @@ class _DenseVariantBase(_MatmulFamilyVariantBase):
         # the accumulators convert to the rows' lane: the output's, or the one a fused pool or residual reads them in
         fused = node.attributes.get('fused_pool') or node.attributes.get('fused_residual')
         rows_precision = node.outputs[0].precision if fused is None else fused.input_precision
+        act, rounding_rows = None, precision['output']
+        if fused_act is not None and fused_act.activation != 'relu':
+            act, rows = resolve_fused_horner(node, device, fused_act, precision['output'])
+            rows_precision, rounding_rows = fused_act.input_precision, rows
         shift = (
             0
             if is_float
@@ -218,7 +277,7 @@ class _DenseVariantBase(_MatmulFamilyVariantBase):
             io_views=io_views,
             shift=shift,
             accumulator_tag=accumulator_tag,
-            rounding_mode='conv_even' if is_float else aie_rounding_token(precision['output']),
+            rounding_mode='conv_even' if is_float else aie_rounding_token(rounding_rows),
             bank_mem_bytes=int(device.bank_mem_bytes),
             alternating_horizontal=device.alternating_horizontal,
             flags=DenseFlags(
@@ -228,6 +287,7 @@ class _DenseVariantBase(_MatmulFamilyVariantBase):
             ),
             lhs_inner_shards=lhs_inner_shards,
             row_blocks=tiling.row_blocks,
+            act=act,
         )
 
     def input_inner_shards(self, node, config, tensor_name):
@@ -292,9 +352,10 @@ class _DenseVariantBase(_MatmulFamilyVariantBase):
             rom_artifact(inst, 'bias', '1d', packed_bias, p.precision['bias'], 'bias'),
         ]
 
-    def validate_config(self, node: OpNode, config: DenseConfig, _device) -> None:
+    def validate_config(self, node: OpNode, config: DenseConfig, device) -> None:
         if config.shift < 0:
             raise ValueError(f'{node.name}: dense accumulator output shift must be non-negative, got {config.shift}.')
+        check_fused_horner(node, config.act, device)
 
     def build_ports(self, node: OpNode, config: DenseConfig):
         cas_length = int(config.parallelism.cas_length)
@@ -391,7 +452,7 @@ class DensePoolOpImplVariant(DenseOpImplVariant):
     and the chain's last kernel sums their codes; the rows may arrive regrouped (VIEW_REGROUP_ROWS)."""
 
     variant_id = 'dense.b.r.pool.v1'
-    supported_fusions = DenseOpImplVariant.supported_fusions | {'average_pool', 'sum_pool'}
+    supported_fusions = (DenseOpImplVariant.supported_fusions - {'activation'}) | {'average_pool', 'sum_pool'}
     supported_output_views = frozenset({VIEW_REGROUP_ROWS})
     graph_name = 'dense_pool_graph'
 
@@ -479,7 +540,7 @@ class _ResidualDenseMixin:
     kernel reads the residual's share of its output on `in2`, staged as that output leaves, in its own tile's
     `PING_PONG_BANKS` crossed with the buffers there, and adds it to its rows as add.v1 adds them."""
 
-    supported_fusions = _DenseVariantBase.supported_fusions | {'residual'}
+    supported_fusions = (_DenseVariantBase.supported_fusions - {'activation'}) | {'residual'}
     graph_header = 'dense_residual_graph.h'
     graph_name = 'dense_residual_graph'
 

@@ -17,6 +17,7 @@ FUSIONS = frozenset(
     {
         'bias',
         'relu',
+        'activation',
         'output_scale',
         'input_scale',
         'apply_alpha',
@@ -34,7 +35,7 @@ def fusions_of(node: Any) -> frozenset:
             fused.add(role)
     activation = node.attributes.get('fused_activation')
     if activation is not None:
-        fused.add(activation.activation)
+        fused.add(activation.capability)
     pool = node.attributes.get('fused_pool')
     if pool is not None:
         fused.add(f'{pool.kind}_pool')
@@ -72,6 +73,11 @@ class FamilyResolver(ABC):
         their blocks; () leaves it to resolution. Legality is resolution's call."""
         return ()
 
+    def runs_unfused(self, _node: Any) -> bool:
+        """Whether a variant of this family runs `node` as a kernel of its own; False leaves the node to run fused into
+        its producer, or to be refused where its producer does not fuse it."""
+        return True
+
     def fallback_kernels(self, _node: Any, _device: Any) -> Tuple[Dict[str, Any], ...]:
         """Directives resolving the node with a kernel its resolution prefers not to, which takes fewer tiles: a
         design search falls back on it where the preferred kernel's design does not fit the budget, or, optimizing
@@ -106,7 +112,7 @@ class FamilyResolver(ABC):
 
     def _check_fused_activation(self, node: Any) -> None:
         fused = node.attributes.get('fused_activation')
-        if fused is not None and fused.activation not in self.supported_fusions:
+        if fused is not None and fused.capability not in self.supported_fusions:
             raise ValueError(f'{node.name}: {self.op_type} cannot fuse the activation {fused.activation!r}.')
 
     def resolve(

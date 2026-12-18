@@ -14,6 +14,7 @@
 #include <type_traits>
 #include <utility>
 #include "parameters.h"
+#include "../dense_bias_relu/dense_activation.h"
 
 using namespace adf;
 
@@ -107,14 +108,18 @@ __attribute__((always_inline)) static inline aie::vector<T, ConfigT::M * 8> conv
 }
 
 // A register tile's output. AIE1 applies a fused ReLU in int16 and packs once: an int8 max there went through the
-// stack. Saturating to int16, then to int8, equals saturating to int8.
+// stack. Saturating to int16, then to int8, equals saturating to int8. A fused Horner activation (USE_ACT) reads
+// the tile narrowed to its rows, exactly as the Dense epilogue does (dense_activation.h).
 template<typename ConfigT, typename MMUL>
 __attribute__((always_inline)) static inline aie::vector<typename ConfigT::result_t, ConfigT::M * 8>
 conv2d_activate(MMUL& acc)
 {
   using result_t = typename ConfigT::result_t;
   using pool_t = conv2d_pool_t<ConfigT>;
-  if constexpr (ConfigT::USE_RELU && !std::is_same_v<pool_t, result_t>) {
+  if constexpr (ConfigT::USE_ACT) {
+    static_assert(!ConfigT::POOL, "a fused Horner activation runs on a frame without a fused pool");
+    return dense_activation<ConfigT>(acc.template to_vector<result_t>(ConfigT::SHIFT));
+  } else if constexpr (ConfigT::USE_RELU && !std::is_same_v<pool_t, result_t>) {
     return aie::max(acc.template to_vector<pool_t>(ConfigT::SHIFT), pool_t(0)).template pack<result_t>();
   } else {
     aie::vector<result_t, ConfigT::M * 8> tile = acc.template to_vector<result_t>(ConfigT::SHIFT);

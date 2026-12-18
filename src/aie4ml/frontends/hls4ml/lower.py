@@ -30,6 +30,11 @@ from .utils import (
 )
 
 
+def _is_elu(layer) -> bool:
+    """Keras ELU() and Activation('elu') reach hls4ml as a ParametrizedActivation named elu."""
+    return layer.class_name == 'ParametrizedActivation' and str(layer.get_attr('activation', '')).lower() == 'elu'
+
+
 class LowerToAieIr(ModelOptimizerPass):
     """Build the shared IR graph from the frontend model."""
 
@@ -93,6 +98,12 @@ class LowerToAieIr(ModelOptimizerPass):
             )
             self._collect_metadata(layer, node)
             node.directives.update(extract_layer_directives(layer, model))
+            if (
+                node.op_type == 'activation'
+                and 'act_precision' not in node.directives
+                and getattr(model.config, 'layer_name_precision', {}).get(f'{layer.name.lower()}_result') == 'auto'
+            ):
+                node.directives['act_precision'] = 'auto'
 
             if node.op_type in ('dense', 'conv2d'):
                 weight_tv, bias_tv = _create_weight_tensors(layer, graph)
@@ -214,7 +225,7 @@ class LowerToAieIr(ModelOptimizerPass):
             if epsilon is not None:
                 meta['epsilon'] = float(epsilon)
 
-        if layer.class_name == 'Activation':
+        if layer.class_name == 'Activation' or _is_elu(layer):
             meta['input_roles'] = ['lhs']
             act = (layer.get_attr('activation', '') or '').lower()
             if act:
@@ -281,6 +292,14 @@ class LowerToAieIr(ModelOptimizerPass):
             return 'transpose'
         if layer.class_name == 'LayerNormalization':
             return 'layer_norm'
+        if _is_elu(layer):
+            alpha = float(layer.get_attr('activ_param', 1.0))
+            if alpha != 1.0:
+                raise NotImplementedError(
+                    f'{layer.name}: elu with alpha={alpha:g} is not supported; '
+                    'the activation kernel computes elu with alpha 1 only.'
+                )
+            return 'activation'
         return layer.class_name.lower()
 
     def _normalize_transpose_perm(self, node: OpNode, output_shape) -> None:

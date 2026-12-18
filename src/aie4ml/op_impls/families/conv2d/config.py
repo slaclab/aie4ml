@@ -7,7 +7,7 @@ import numpy as np
 
 from ...utils import ParallelismConfig, SpatialAccess2D, TensorView
 from ...utils.math import align_up
-from ..matmul.config import MatmulMicrotileConfig
+from ..matmul.config import DenseActConfig, MatmulMicrotileConfig
 
 TRANSFER_ALIGN_BYTES = 16
 """A kernel buffer is whole 16-byte units -- the compiler rounds any other size up -- so an inference
@@ -56,6 +56,7 @@ class Conv2dConfig:
     flags: Conv2dFlags
     pool: Optional[Pool2DConfig]
     input_fold: Optional[InputFold]  # the kernel reads its input folded, `spatial` the 1x1 window over it
+    act: Optional[DenseActConfig] = None  # a Horner activation fused into the epilogue (dense_activation.h)
 
 
 @dataclass(frozen=True)

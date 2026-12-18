@@ -17,7 +17,20 @@ _DIRECTIVE_FIELDS = {
     'io_route': ('inputs', 'outputs'),
     'hccs': ('B', 'S', 'Dmax', 'param_sets', 'inv_shift', 'use_clb'),
 }
-DIRECTIVES = frozenset({*_DIRECTIVE_FIELDS, 'layout', 'ports', 'approximation', 'input_fold'})
+DIRECTIVES = frozenset(
+    {
+        *_DIRECTIVE_FIELDS,
+        'layout',
+        'ports',
+        'approximation',
+        'input_fold',
+        'horner_degree',
+        'fuse_activation',
+        'act_precision',
+        'method',
+        'lut_size',
+    }
+)
 LAYER_NODE_SUFFIX = '_aie'  # a layer's node is `<layer>_aie`
 
 
@@ -105,6 +118,36 @@ def normalize_directives(name: str, raw: Any) -> Dict[str, Any]:
 
     if 'approximation' in raw:
         directives['approximation'] = str(raw['approximation'])
+
+    if 'horner_degree' in raw:
+        degree = raw['horner_degree']
+        if isinstance(degree, bool) or not isinstance(degree, int) or degree < 1:
+            raise ValueError(f'{name}: horner_degree must be a positive integer, got {degree!r}.')
+        directives['horner_degree'] = degree
+
+    if 'fuse_activation' in raw:
+        fuse = raw['fuse_activation']
+        if not isinstance(fuse, bool):
+            raise ValueError(f'{name}: fuse_activation must be True or False, got {fuse!r}.')
+        directives['fuse_activation'] = fuse
+
+    if 'act_precision' in raw:
+        mode = raw['act_precision']
+        if mode not in ('auto', 'pinned'):
+            raise ValueError(f"{name}: act_precision must be 'auto' or 'pinned', got {mode!r}.")
+        directives['act_precision'] = mode
+
+    if 'method' in raw:
+        method = str(raw['method']).lower()
+        if method not in ('horner', 'lut'):
+            raise ValueError(f"{name}: method must be 'horner' or 'lut', got {raw['method']!r}.")
+        directives['method'] = method
+
+    if 'lut_size' in raw:
+        v = raw['lut_size']
+        if isinstance(v, bool) or not isinstance(v, int) or v < 1 or (v & (v - 1)) != 0:
+            raise ValueError(f'{name}: lut_size must be a positive power of two, got {v!r}.')
+        directives['lut_size'] = v
 
     if 'hccs' in raw:
         directives['hccs'] = _group(name, 'hccs', raw['hccs'])

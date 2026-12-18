@@ -51,6 +51,7 @@ from ..matmul.common import (
     np_dtype_for_spec,
 )
 from ..matmul.config import MatmulMicrotileConfig
+from ..matmul.dense import check_fused_horner, resolve_fused_horner
 from .common import (
     CHANNEL_BLOCK,
     describe_frame_staging,
@@ -140,7 +141,7 @@ class Conv2dOpImplVariant(OpImplVariant):
     """
 
     variant_id = 'conv2d.b.r.v1'
-    supported_fusions = frozenset({'bias', 'relu', 'max_pool'})
+    supported_fusions = frozenset({'bias', 'relu', 'activation', 'max_pool'})
     supported_output_views = frozenset({VIEW_FLATTEN_2D})
     op_type = 'conv2d'
     graph_header = 'conv2d_graph.h'
@@ -277,9 +278,20 @@ class Conv2dOpImplVariant(OpImplVariant):
         else:
             io_views[out.name] = self._output_frame(node, parallelism, column_block=block, column_align=column_align)
 
-        shift = resolve_accumulator_output_shift(lhs.precision, out.precision, rhs.precision)
         fused_act = node.attributes.get('fused_activation')
         use_relu = fused_act is not None and fused_act.activation == 'relu'
+        # A Horner activation in the epilogue (dense_activation.h, as Dense runs it): the accumulators narrow to the
+        # rows it reads, in their precision and rounding, and it writes the output.
+        act, rows_precision, rounding_rows = None, out.precision, precision['output']
+        if fused_act is not None and fused_act.activation != 'relu':
+            if pool is not None:
+                raise ConfigRefused(
+                    f'{node.name}: a fused {fused_act.activation} runs on each pixel before a pool, and the pooled '
+                    'epilogue rounds the accumulators straight into the max; run the pool or the activation apart.'
+                )
+            act, rows = resolve_fused_horner(node, device, fused_act, precision['output'])
+            rows_precision, rounding_rows = fused_act.input_precision, rows
+        shift = resolve_accumulator_output_shift(lhs.precision, rows_precision, rhs.precision)
 
         return Conv2dConfig(
             precision=precision,
@@ -288,7 +300,7 @@ class Conv2dOpImplVariant(OpImplVariant):
             io_views=io_views,
             shift=shift,
             accumulator_tag=accumulator_tag,
-            rounding_mode=aie_rounding_token(precision['output']),
+            rounding_mode=aie_rounding_token(rounding_rows),
             spatial_blocks=spatial_blocks,
             spatial=spatial,
             groups=int(node.metadata['groups']),
@@ -297,6 +309,7 @@ class Conv2dOpImplVariant(OpImplVariant):
             flags=Conv2dFlags(use_relu=use_relu, emit_flattened=flatten),
             pool=pool,
             input_fold=input_fold,
+            act=act,
         )
 
     def _fold_unit(self, node: OpNode, generation: str) -> int:
@@ -446,6 +459,7 @@ class Conv2dOpImplVariant(OpImplVariant):
     def validate_config(self, node: OpNode, config: Conv2dConfig, device) -> None:
         if config.shift < 0:
             raise ValueError(f'{node.name}: conv2d accumulator output shift must be non-negative, got {config.shift}.')
+        check_fused_horner(node, config.act, device)
         params = self.build_template_params(node, config, {'row': 0, 'col': 0})
         # The kernel computes whole register tiles, so it reads past the last output pixel. A strided
         # frame holds its columns in `stride_w` polyphase classes and every class must reach that
@@ -940,7 +954,7 @@ class Conv2dStreamOpImplVariant(Conv2dOpImplVariant):
 
     variant_id = 'conv2d.s.r.v1'
     input_port_kind = output_port_kind = PORT_KIND_STREAM
-    supported_fusions = frozenset({'bias', 'relu'})  # it writes a frame: no pool, no flattened row
+    supported_fusions = frozenset({'bias', 'relu', 'activation'})  # it writes a frame: no pool, no flattened row
     supported_output_views = frozenset()
 
     def resolve(self, node: OpNode, device, directives, input_contracts) -> Conv2dConfig:

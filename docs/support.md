@@ -208,6 +208,21 @@ It is not bit-exact with the QDQ graph: the graph rounds each normalised probabi
 keeps them unnormalised and divides each output once. An output can differ from the graph's by about a code;
 accuracy against float attention is the same, and it is much cheaper than rounding every probability exactly.
 
+## Activation functions (Tanh, Sigmoid, Gelu, Elu)
+
+- **Methods**: `method: 'lut'` (a table of `lut_size` entries, span x 2^k) or `method: 'horner'` (the default: a
+  fitted polynomial of `horner_degree` 1 to the measured cap, default 7 lowered to the cap). On AIE-ML a table uses
+  `aie::parallel_lookup`; on AIE1 a scalar gather from one table.
+- **Formats**: int8 and int16 on AIE1 and AIE-ML (int8 runs through the int16 kernels); float32 on AIE1 and bfloat16
+  on AIE-ML. float32 on AIE-ML, bfloat16 on AIE1, int32 and AIE-MLv2 are refused. The output has the input's width.
+- **Precision**: `act_precision: 'auto'` sets the input frac to the finest one that holds the fitted range and the
+  output frac from the kernel; a frac above that bound, or a degree above its cap, is refused. Elu with alpha 1 only.
+- **Accuracy**: each layer's predicted error against the true function is logged, with a warning above 8 output LSB
+  (int16 tanh and sigmoid stay above it at every setting).
+- **Placement**: a kernel of its own. A Horner activation after a Dense or Conv2D is fused into its producer unless
+  `fuse_activation: False`; the fused path is not part of the tested scope. Details and test coverage:
+  [docs/activations/README.md](activations/README.md).
+
 ## Folded operators
 
 These never become kernels of their own:
@@ -254,7 +269,8 @@ stream through it.
   is rewritten head by head. A 4-bit integer tensor (INT4, UINT4) is refused: no kernel computes in fewer than 8
   bits, and int8 holds its values exactly.
 - **hls4ml**: Keras 3 and QKeras v3 through hls4ml 1.4 (or the upstream commit in the README). Supported layers:
-  Dense, Conv2D, DepthwiseConv2D, QConv2DBatchnorm, MaxPooling2D, Flatten, ReLU activations and LayerNormalization.
+  Dense, Conv2D, DepthwiseConv2D, QConv2DBatchnorm, MaxPooling2D, Flatten, ReLU, tanh, sigmoid, gelu and elu
+  activations (including Keras `ELU`) and LayerNormalization.
   Precisions must be fixed-point: a float model (float, bfloat16) goes through the ONNX frontend.
   A SeparableConv2D must be split into its depthwise and pointwise layers. Convert with `bit_exact=True`, as without
   it hls4ml drops a trailing quantizer. hls4ml rewrites a Dense on a rank-3 input into a PointwiseConv1D that loses

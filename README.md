@@ -60,6 +60,9 @@ Documentation and usage: [https://github.com/dimdano/aie4ml](https://github.com/
 
 Tutorial 1: [`tutorials/tutorial_1.ipynb`](tutorials/tutorial_1.ipynb)
 Tutorial 2: [`tutorials/tutorial_2.ipynb`](tutorials/tutorial_2.ipynb)
+Tutorial 4, activation functions (tanh, sigmoid, gelu, elu by lookup table and Horner polynomial; int8, int16,
+float32 on AIE, bfloat16 on AIE-ML): [`tutorials/tutorial_4_activations.ipynb`](tutorials/tutorial_4_activations.ipynb)
+(also runs as a script, `tutorials/tutorial_4_activations.py`)
 
 General `hls4ml` concepts: [https://fastmachinelearning.org/hls4ml](https://fastmachinelearning.org/hls4ml)
 
